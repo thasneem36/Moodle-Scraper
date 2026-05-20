@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}Moodle Downloader{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div class="app-layout">
+
+  <!-- ── Sidebar ── -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <h1>⬇ Moodle Downloader</h1>
+      <span class="version">v2.0</span>
+    </div>
+
+    <div class="sidebar-section-label">COURSES</div>
+
+    <div class="course-list" id="course-list">
+      <div class="course-loading">
+        <span class="spinner-sm"></span> Loading…
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <a href="{{ url_for('dashboard') }}" class="sidebar-link
+         {% if request.endpoint == 'dashboard' %}active{% endif %}">
+        📂 Dashboard
+      </a>
+      <a href="{{ url_for('settings') }}" class="sidebar-link
+         {% if request.endpoint == 'settings' %}active{% endif %}">
+        ⚙ Settings
+      </a>
+      <a href="{{ url_for('history') }}" class="sidebar-link
+         {% if request.endpoint == 'history' %}active{% endif %}">
+        📋 History
+      </a>
+      <a href="{{ url_for('logout') }}" class="sidebar-link sidebar-link-logout">
+        ⏻ Logout
+      </a>
+      {% if username %}
+      <div class="sidebar-user">{{ username }}</div>
+      {% endif %}
+    </div>
+  </aside>
+
+  <!-- ── Main content ── -->
+  <main class="main-content">
+    {% block content %}{% endblock %}
+  </main>
+
+</div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

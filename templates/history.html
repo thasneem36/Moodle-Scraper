@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{% block title %}Download History — Moodle Downloader{% endblock %}
+
+{% block content %}
+<div class="history-wrap">
+
+  <div class="history-header">
+    <h2>Download History</h2>
+    <span class="history-count">{{ downloads|length }} records</span>
+  </div>
+
+  {% if downloads %}
+  <table class="history-table">
+    <thead>
+      <tr>
+        <th>Status</th>
+        <th>Filename</th>
+        <th>Type</th>
+        <th>Course</th>
+        <th>Section</th>
+        <th>Downloaded</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for d in downloads %}
+      <tr>
+        <td>
+          <span class="status-badge status-{{ d.status }}">
+            {% if d.status == 'done' %}Downloaded
+            {% elif d.status == 'failed' %}Failed
+            {% elif d.status == 'saved_link' %}Saved link
+            {% elif d.status == 'downloading' %}In progress
+            {% else %}Pending{% endif %}
+          </span>
+        </td>
+        <td class="td-name" title="{{ d.filename }}">{{ d.filename }}</td>
+        <td>
+          <span class="type-badge" style="background:rgba(255,255,255,.07);
+                color:var(--text-secondary);">{{ d.file_type or 'FILE' }}</span>
+        </td>
+        <td class="td-name" title="{{ d.course_name }}">{{ d.course_name }}</td>
+        <td class="td-name" title="{{ d.section_name }}">{{ d.section_name }}</td>
+        <td>{{ d.downloaded_at[:16] if d.downloaded_at else '—' }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty-state" style="height:60vh;">
+    <div class="empty-icon">📋</div>
+    <p>No downloads yet.</p>
+  </div>
+  {% endif %}
+
+</div>
+{% endblock %}

@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard — Moodle Downloader{% endblock %}
+
+{% block content %}
+<!-- Pass save_path to JS -->
+<span id="save-path-data" data-path="{{ save_path }}" style="display:none"></span>
+
+<div class="file-browser-wrap">
+
+  <!-- ── Toolbar ── -->
+  <div class="browser-toolbar">
+    <div class="browser-title-group">
+      <span class="browser-title" id="browser-title">Select a course</span>
+      <span class="browser-count"  id="browser-count"></span>
+    </div>
+    <div class="browser-actions">
+      <span id="sel-count" class="sel-count"></span>
+      <button class="btn btn-ghost btn-sm" onclick="selectAll()">Select All</button>
+      <button class="btn btn-ghost btn-sm" onclick="deselectAll()">Deselect</button>
+      <button class="btn btn-accent btn-sm" id="dl-btn" disabled
+              onclick="startDownloads()">⬇ Download</button>
+    </div>
+  </div>
+
+  <!-- ── Filter bar ── -->
+  <div class="filter-bar" id="filter-bar"></div>
+
+  <!-- ── REC warning banner ── -->
+  <div class="rec-banner" id="rec-banner">
+    ⚠ Recordings need Google Drive access. Make sure you've connected your Google account
+    in <a href="{{ url_for('settings') }}">Settings</a> first.
+  </div>
+
+  <!-- ── File list ── -->
+  <div class="file-scroll" id="file-scroll">
+    <div class="empty-state">
+      <div class="empty-icon">📚</div>
+      <p>Click a course on the left to browse its files.</p>
+    </div>
+  </div>
+
+  <!-- ── Progress panel ── -->
+  <div class="progress-panel" id="progress-panel">
+    <div class="progress-header">
+      <span class="progress-title"   id="progress-title">Idle</span>
+      <span class="progress-overall" id="progress-overall"></span>
+      <span class="progress-pct"     id="progress-pct"></span>
+      <span class="progress-speed"   id="progress-speed"></span>
+    </div>
+
+    <div class="progress-bar-wrap">
+      <div class="progress-bar-track">
+        <div class="progress-bar-fill" id="progress-fill" style="width:0%"></div>
+      </div>
+    </div>
+
+    <div class="progress-log" id="progress-log"></div>
+
+    <div class="progress-footer">
+      <button class="btn btn-success btn-sm" onclick="openFolder()">📁 Open Folder</button>
+      <button class="btn btn-danger  btn-sm" onclick="cancelDownload()">✕ Cancel</button>
+      <button class="btn btn-ghost   btn-sm" onclick="hideProgressPanel()"
+              style="margin-left:auto;">Hide</button>
+    </div>
+  </div>
+
+</div>
+{% endblock %}

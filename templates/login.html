@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Login — Moodle Downloader</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+
+    <div class="login-logo">
+      <div class="login-icon">⬇</div>
+      <h1>Moodle Downloader</h1>
+      <p>Enter your Moodle credentials to continue</p>
+    </div>
+
+    {% if error %}
+    <div class="alert alert-danger">{{ error }}</div>
+    {% endif %}
+
+    <!-- Auto-redirect banner: shown while background login is in progress -->
+    <div id="auto-login-banner" class="alert alert-info"
+         style="font-size:12px;margin-bottom:20px;display:none;">
+      <span id="auto-login-spinner" class="spinner" style="margin-right:6px;"></span>
+      <span id="auto-login-msg">Auto-login in progress…</span>
+    </div>
+
+    <div class="alert alert-info" style="font-size:12px;margin-bottom:20px;">
+      💡 Fill in your <code>.env</code> file once to skip this page on every startup.<br>
+      Required keys: <code>MOODLE_URL</code> · <code>MOODLE_USERNAME</code> ·
+      <code>MOODLE_PASSWORD</code> · <code>GOOGLE_EMAIL</code> · <code>GOOGLE_PASSWORD</code>
+    </div>
+
+    <form method="post" action="{{ url_for('login') }}" id="login-form">
+      <div class="form-group">
+        <label for="moodle_url">Moodle URL</label>
+        <input class="form-control" type="url" id="moodle_url" name="moodle_url"
+               placeholder="https://lms.university.edu"
+               value="{{ cfg.moodle_url }}" required>
+      </div>
+
+      <div class="form-group">
+        <label for="moodle_username">Username</label>
+        <input class="form-control" type="text" id="moodle_username" name="moodle_username"
+               placeholder="your.username"
+               value="{{ cfg.moodle_username }}" required autocomplete="username">
+      </div>
+
+      <div class="form-group">
+        <label for="moodle_password">Password</label>
+        <div class="pw-wrap">
+          <input class="form-control" type="password" id="moodle_password" name="moodle_password"
+                 placeholder="••••••••" required autocomplete="current-password">
+          <button type="button" class="pw-toggle" onclick="togglePw('moodle_password')">👁</button>
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn-accent btn-block" id="login-btn"
+              onclick="this.innerHTML='<span class=\'spinner\'></span> Signing in…';
+                       this.disabled=true; this.closest('form').submit();">
+        Sign In
+      </button>
+    </form>
+
+  </div>
+</div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+<script>
+(function () {
+  // Poll /api/auth-status every 3 s.
+  // If the background thread has already logged in, redirect immediately.
+  const banner  = document.getElementById("auto-login-banner");
+  const msg     = document.getElementById("auto-login-msg");
+  let   attempts = 0;
+
+  async function checkAuth() {
+    try {
+      const res  = await fetch("/api/auth-status");
+      const data = await res.json();
+      if (data.logged_in) {
+        if (msg) msg.textContent = "Logged in! Redirecting…";
+        window.location.href = "/dashboard";
+        return;
+      }
+    } catch (_) {}
+
+    attempts++;
+    // Show the banner after the first poll so it doesn't flash on instant-redirect
+    if (attempts === 1 && banner) banner.style.display = "";
+
+    // Stop polling after 3 minutes (background login gave up)
+    if (attempts < 60) setTimeout(checkAuth, 3000);
+    else if (banner) {
+      banner.className = "alert alert-danger";
+      if (msg) msg.textContent = "Auto-login timed out — please sign in manually.";
+      const spinner = document.getElementById("auto-login-spinner");
+      if (spinner) spinner.style.display = "none";
+    }
+  }
+
+  checkAuth();
+})();
+</script>
+</body>
+</html>

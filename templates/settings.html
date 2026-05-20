@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+
+{% block title %}Settings — Moodle Downloader{% endblock %}
+
+{% block content %}
+<div class="settings-wrap">
+
+  {% if msg %}
+  <div class="alert alert-success">{{ msg }}</div>
+  {% endif %}
+  {% if error %}
+  <div class="alert alert-danger">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('settings') }}">
+
+    <!-- ── Moodle credentials ── -->
+    <div class="settings-card">
+      <h2>🎓 Moodle Credentials</h2>
+      <p class="settings-hint">These are also saved to your <code>.env</code> file automatically.</p>
+
+      <div class="form-group">
+        <label>Moodle URL</label>
+        <input class="form-control" type="url" name="moodle_url"
+               value="{{ cfg.moodle_url }}" placeholder="https://lms.university.edu">
+      </div>
+      <div class="form-group">
+        <label>Username</label>
+        <input class="form-control" type="text" name="moodle_username"
+               value="{{ cfg.moodle_username }}" placeholder="your.username">
+      </div>
+      <div class="form-group">
+        <label>Password</label>
+        <div class="pw-wrap">
+          <input class="form-control" type="password" id="moodle_password" name="moodle_password"
+                 value="{{ cfg.moodle_password }}" placeholder="••••••••">
+          <button type="button" class="pw-toggle" onclick="togglePw('moodle_password')">👁</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── Google account ── -->
+    <div class="settings-card">
+      <h2>🔑 Google Account</h2>
+      <p class="settings-hint">
+        Required to download Google Drive recordings.
+        Credentials are saved to <code>.env</code> and used automatically on next startup.
+      </p>
+
+      <div id="google-status"
+           class="google-status {{ 'connected' if google_connected else 'disconnected' }}"
+           style="margin-bottom:16px;">
+        {{ '● Connected' if google_connected else '○ Not connected' }}
+      </div>
+
+      <div class="form-group">
+        <label>Google Email</label>
+        <input class="form-control" type="email" id="google_email" name="google_email"
+               value="{{ cfg.google_email }}" placeholder="you@gmail.com">
+      </div>
+      <div class="form-group">
+        <label>Google Password</label>
+        <div class="pw-wrap">
+          <input class="form-control" type="password" id="google_password" name="google_password"
+                 value="{{ cfg.google_password }}" placeholder="••••••••">
+          <button type="button" class="pw-toggle" onclick="togglePw('google_password')">👁</button>
+        </div>
+      </div>
+
+      <div class="settings-row">
+        <button type="button" class="btn btn-accent" id="connect-google-btn"
+                onclick="connectGoogle()">
+          Connect Google Account
+        </button>
+        <span class="settings-hint" style="margin:0;">Connects now without saving the form.</span>
+      </div>
+    </div>
+
+    <!-- ── Download settings ── -->
+    <div class="settings-card">
+      <h2>⚙ Download Settings</h2>
+
+      <div class="form-group">
+        <label>Save Folder</label>
+        <input class="form-control" type="text" name="save_path"
+               value="{{ cfg.save_path }}" placeholder="~/Downloads/MoodleFiles">
+      </div>
+      <div class="form-group">
+        <label>Max Concurrent Downloads (1–5)</label>
+        <input class="form-control" type="number" name="max_concurrent_downloads"
+               value="{{ cfg.max_concurrent_downloads }}" min="1" max="5"
+               style="max-width:100px;">
+      </div>
+
+      <button type="submit" class="btn btn-accent">💾 Save All Settings</button>
+    </div>
+
+  </form>
+</div>
+{% endblock %}
