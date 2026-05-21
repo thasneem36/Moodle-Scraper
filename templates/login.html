@@ -4,6 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Login — Moodle Downloader</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
@@ -11,7 +14,7 @@
   <div class="login-card">
 
     <div class="login-logo">
-      <div class="login-icon">⬇</div>
+      <div class="login-icon-wrap">⬇</div>
       <h1>Moodle Downloader</h1>
       <p>Enter your Moodle credentials to continue</p>
     </div>
@@ -20,7 +23,7 @@
     <div class="alert alert-danger">{{ error }}</div>
     {% endif %}
 
-    <!-- Auto-redirect banner: shown while background login is in progress -->
+    <!-- Auto-redirect banner -->
     <div id="auto-login-banner" class="alert alert-info"
          style="font-size:12px;margin-bottom:20px;display:none;">
       <span id="auto-login-spinner" class="spinner" style="margin-right:6px;"></span>
@@ -29,7 +32,7 @@
 
     <div class="alert alert-info" style="font-size:12px;margin-bottom:20px;">
       💡 Fill in your <code>.env</code> file once to skip this page on every startup.<br>
-      Required keys: <code>MOODLE_URL</code> · <code>MOODLE_USERNAME</code> ·
+      Required: <code>MOODLE_URL</code> · <code>MOODLE_USERNAME</code> ·
       <code>MOODLE_PASSWORD</code> · <code>GOOGLE_EMAIL</code> · <code>GOOGLE_PASSWORD</code>
     </div>
 
@@ -69,8 +72,6 @@
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 <script>
 (function () {
-  // Poll /api/auth-status every 3 s.
-  // If the background thread has already logged in, redirect immediately.
   const banner  = document.getElementById("auto-login-banner");
   const msg     = document.getElementById("auto-login-msg");
   let   attempts = 0;
@@ -87,10 +88,8 @@
     } catch (_) {}
 
     attempts++;
-    // Show the banner after the first poll so it doesn't flash on instant-redirect
     if (attempts === 1 && banner) banner.style.display = "";
 
-    // Stop polling after 3 minutes (background login gave up)
     if (attempts < 60) setTimeout(checkAuth, 3000);
     else if (banner) {
       banner.className = "alert alert-danger";

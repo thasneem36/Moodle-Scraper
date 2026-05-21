@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import webbrowser
+from collections import deque
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
@@ -17,7 +21,7 @@ from flask import (
 
 import config
 import database
-from downloader import FileDownloader
+from downloader import FileDownloader, _sanitize
 from scraper import MoodleScraper
 
 app = Flask(__name__)
@@ -29,7 +33,6 @@ threading.Thread(target=_async_loop.run_forever, daemon=True).start()
 
 
 def run_async(coro, timeout: int = 120):
-    """Submit a coroutine to the persistent loop and block until result."""
     future = asyncio.run_coroutine_threadsafe(coro, _async_loop)
     return future.result(timeout=timeout)
 
@@ -38,16 +41,32 @@ def run_async(coro, timeout: int = 120):
 _scraper          = MoodleScraper()
 _downloader       = FileDownloader()
 _progress_q: queue.Queue = queue.Queue()
-_dl_running       = False   # guard against concurrent download starts
-_google_connected = False   # module-level flag (survives across requests)
-_google_cookies:  dict = {} # Google auth cookies captured after Drive login
+_dl_running       = False
+_google_connected = False
+_google_cookies:  dict = {}
+
+# ── Terminal broadcast ────────────────────────────────────────────────────────
+_terminal_clients: list[queue.Queue] = []
+_terminal_lock    = threading.Lock()
+_terminal_buffer: deque = deque(maxlen=100)   # replay to late-joining clients
+
+
+def push_terminal(type_: str, message: str) -> None:
+    ts   = datetime.now().strftime("%H:%M:%S")
+    data = {"type": type_, "message": message, "timestamp": ts}
+    _terminal_buffer.append(data)
+    with _terminal_lock:
+        for q in list(_terminal_clients):
+            try:
+                q.put_nowait(data)
+            except queue.Full:
+                pass
 
 
 # ── Auto-session sync ─────────────────────────────────────────────────────────
 
 @app.before_request
 def _sync_session():
-    """Populate Flask session when Playwright is already logged in (e.g. auto-login)."""
     if _scraper.is_logged_in and not session.get("logged_in"):
         cfg = config.get_config()
         session["logged_in"] = True
@@ -89,10 +108,8 @@ def login():
         moodle_url = request.form.get("moodle_url", "").strip()
         username   = request.form.get("moodle_username", "").strip()
         password   = request.form.get("moodle_password", "")
-
         try:
             run_async(_scraper.login_moodle(moodle_url, username, password))
-            # Persist to .env so next startup can auto-login
             config.save_config({
                 "MOODLE_URL":      moodle_url,
                 "MOODLE_USERNAME": username,
@@ -100,6 +117,7 @@ def login():
             })
             session["logged_in"] = True
             session["username"]  = username
+            push_terminal("LOGIN", f"✓ Moodle login successful as {username}")
             return redirect(url_for("dashboard"))
         except Exception as exc:
             error = str(exc)
@@ -177,7 +195,6 @@ def history():
 
 @app.route("/api/auth-status")
 def api_auth_status():
-    """Polled by the login page to detect when background auto-login finishes."""
     logged_in = bool(_scraper.is_logged_in)
     if logged_in and not session.get("logged_in"):
         cfg = config.get_config()
@@ -185,10 +202,7 @@ def api_auth_status():
         session["username"]  = cfg.get("moodle_username", "")
     if _google_connected and not session.get("google_connected"):
         session["google_connected"] = True
-    return jsonify({
-        "logged_in":       logged_in,
-        "google_connected": _google_connected,
-    })
+    return jsonify({"logged_in": logged_in, "google_connected": _google_connected})
 
 
 @app.route("/api/courses")
@@ -208,20 +222,21 @@ def api_course(course_id):
     course_name = request.args.get("course_name", "")
     if not url:
         return jsonify({"error": "No URL provided"}), 400
+    push_terminal("INFO", f"Scanning course: {course_name} …")
     try:
         sections = run_async(_scraper.scan_course(url), timeout=60)
         for sec in sections:
             for f in sec["files"]:
                 f["status"] = database.get_status(f["url"])
                 database.upsert_file(
-                    course_name,
-                    sec["section_name"],
-                    f["name"],
-                    f["url"],
-                    f.get("file_type", "FILE"),
+                    course_name, sec["section_name"],
+                    f["name"], f["url"], f.get("file_type", "FILE"),
                 )
+        total_files = sum(len(s["files"]) for s in sections)
+        push_terminal("INFO", f"Found {total_files} files in {len(sections)} sections")
         return jsonify({"sections": sections})
     except Exception as exc:
+        push_terminal("ERROR", f"Course scan failed: {exc}")
         return jsonify({"error": str(exc)}), 500
 
 
@@ -237,12 +252,113 @@ def api_connect_google():
     if not email or not password:
         return jsonify({"success": False, "error": "Google credentials not found in .env"}), 400
 
+    push_terminal("LOGIN", f"Connecting Google account: {email} …")
     try:
         google_cookie_dict          = run_async(_scraper.login_google(email, password), timeout=90)
         _google_connected           = True
         _google_cookies             = google_cookie_dict
         session["google_connected"] = True
+        push_terminal("LOGIN", f"✓ Google connected ({len(_google_cookies)} cookies)")
         return jsonify({"success": True, "cookies_captured": len(_google_cookies)})
+    except Exception as exc:
+        push_terminal("ERROR", f"Google connect failed: {exc}")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+# ── Terminal SSE ──────────────────────────────────────────────────────────────
+
+@app.route("/api/terminal/stream")
+@login_required
+def terminal_stream():
+    client_q: queue.Queue = queue.Queue(maxsize=500)
+    # Replay recent history to this new client
+    for msg in list(_terminal_buffer):
+        try:
+            client_q.put_nowait(msg)
+        except queue.Full:
+            break
+    with _terminal_lock:
+        _terminal_clients.append(client_q)
+
+    def generate():
+        try:
+            while True:
+                try:
+                    data = client_q.get(timeout=30)
+                    yield f"data: {json.dumps(data)}\n\n"
+                except queue.Empty:
+                    yield 'data: {"type":"heartbeat"}\n\n'
+        finally:
+            with _terminal_lock:
+                try:
+                    _terminal_clients.remove(client_q)
+                except ValueError:
+                    pass
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── File-exists check ─────────────────────────────────────────────────────────
+
+@app.route("/api/check-files", methods=["POST"])
+@login_required
+def api_check_files():
+    data      = request.get_json(silent=True) or {}
+    files     = data.get("files", [])
+    cfg       = config.get_config()
+    base      = Path(cfg.get("save_path", str(Path.home() / "Downloads" / "MoodleFiles")))
+
+    result = []
+    for f in files:
+        course   = _sanitize(f.get("course_name", "Unknown Course"))
+        section  = _sanitize(f.get("section_name", "General"))
+        filename = _sanitize(f.get("name", "file"))
+        ext      = f.get("ext", "")
+        if ext and not filename.lower().endswith(ext):
+            filename += ext
+        predicted = base / course / section / filename
+        exists    = predicted.exists() and predicted.stat().st_size > 0
+        result.append({
+            "url":    f.get("url"),
+            "name":   f.get("name"),
+            "exists": exists,
+            "path":   str(predicted) if exists else "",
+        })
+
+    return jsonify({"files": result})
+
+
+# ── Open file / folder ────────────────────────────────────────────────────────
+
+@app.route("/api/open-file")
+@login_required
+def api_open_file():
+    path      = request.args.get("path", "")
+    open_type = request.args.get("type", "file")   # "file" | "folder"
+
+    if not path:
+        return jsonify({"success": False, "error": "No path provided"}), 400
+
+    try:
+        if open_type == "folder":
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", path])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", path])
+            else:
+                subprocess.Popen(["xdg-open", str(Path(path).parent)])
+        else:
+            if sys.platform == "win32":
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        return jsonify({"success": True})
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
@@ -282,6 +398,7 @@ def api_download_start():
                 f = dict(f)
                 if f.get("file_type") in ("REC", "LINK"):
                     _progress_q.put({"type": "resolving", "filename": f["name"]})
+                    push_terminal("INFO", f"Resolving URL: {f['name']} …")
                     try:
                         future = asyncio.run_coroutine_threadsafe(
                             _scraper.resolve_url_resource(f["url"]), _async_loop
@@ -297,7 +414,7 @@ def api_download_start():
                 _progress_q.put({"type": "done", "done": True})
                 return
 
-            # Step 2: Grab fresh Moodle cookies + snapshot Google cookies
+            # Step 2: Grab fresh cookies
             try:
                 cookies_future = asyncio.run_coroutine_threadsafe(
                     _scraper.get_cookies_dict(), _async_loop
@@ -305,9 +422,9 @@ def api_download_start():
                 cookies = cookies_future.result(timeout=15)
             except Exception:
                 cookies = {}
-            google_cookies_snap = dict(_google_cookies)  # snapshot at download start
+            google_cookies_snap = dict(_google_cookies)
 
-            # Step 3: Progress / complete callbacks
+            # Step 3: Callbacks
             def on_progress(name, url, pct, speed):
                 _progress_q.put({
                     "type":     "progress",
@@ -338,17 +455,21 @@ def api_download_start():
                     "file_path": file_path,
                 })
 
+            def on_terminal(type_: str, message: str):
+                push_terminal(type_, message)
+
             # Step 4: Run the download queue
             dl_future = asyncio.run_coroutine_threadsafe(
                 _downloader.download_queue(
                     resolved, save_path, cookies, google_cookies_snap,
-                    on_progress, on_complete
+                    on_progress, on_complete, on_terminal
                 ),
                 _async_loop,
             )
             dl_future.result(timeout=7200)
 
         except Exception as exc:
+            push_terminal("ERROR", f"Download error: {exc}")
             _progress_q.put({"type": "error", "error": str(exc)})
         finally:
             _dl_running = False
@@ -382,13 +503,13 @@ def api_download_progress():
 @login_required
 def api_download_cancel():
     _downloader.cancel()
+    push_terminal("WARNING", "Download cancelled by user.")
     return jsonify({"cancelled": True})
 
 
 @app.route("/api/test-google-cookies")
 @login_required
 def test_google_cookies():
-    """Debug endpoint — visit to verify Google cookies were captured."""
     key_cookies = ["SID", "HSID", "SSID", "APISID", "SAPISID",
                    "NID", "__Secure-1PSID", "__Secure-3PSID"]
     present = {k: "✓" if k in _google_cookies else "✗" for k in key_cookies}
@@ -415,19 +536,15 @@ def open_folder():
     return jsonify({"ok": True})
 
 
-# ── Background login (runs in daemon thread so Flask starts immediately) ──────
+# ── Background login ──────────────────────────────────────────────────────────
 
 def _background_login() -> None:
-    """
-    Login order: Google first → Moodle second → open browser.
-    Browser only opens after both logins succeed so the user lands
-    straight on the dashboard with everything ready.
-    """
     global _google_connected, _google_cookies
     cfg = config.get_config()
 
-    # ── Step 1: Google ────────────────────────────────────────────────────────
-    print(f"[startup] Step 1 — Logging in to Google as {cfg['google_email']} …")
+    # Step 1: Google
+    push_terminal("LOGIN", f"Logging into Google as {cfg['google_email']} …")
+    print(f"[startup] Step 1 — Google login as {cfg['google_email']} …")
     try:
         google_cookie_dict = run_async(
             _scraper.login_google(cfg["google_email"], cfg["google_password"]),
@@ -435,14 +552,15 @@ def _background_login() -> None:
         )
         _google_connected = True
         _google_cookies   = google_cookie_dict
-        print(f"[startup] ✓ Google login successful ({len(_google_cookies)} cookies captured).")
+        push_terminal("LOGIN", f"✓ Google login successful ({len(_google_cookies)} cookies captured)")
+        print(f"[startup] ✓ Google login OK ({len(_google_cookies)} cookies).")
     except Exception as exc:
+        push_terminal("WARNING", f"Google login failed: {exc} — REC downloads may not work")
         print(f"[startup] ✗ Google login failed: {exc}")
-        print("[startup]   Recordings (REC) may not download. Continuing…")
-        # Don't abort — Moodle-only downloads still work.
 
-    # ── Step 2: Moodle ────────────────────────────────────────────────────────
-    print(f"[startup] Step 2 — Logging in to Moodle as {cfg['moodle_username']} @ {cfg['moodle_url']} …")
+    # Step 2: Moodle
+    push_terminal("LOGIN", f"Logging into Moodle as {cfg['moodle_username']} …")
+    print(f"[startup] Step 2 — Moodle login as {cfg['moodle_username']} …")
     try:
         run_async(
             _scraper.login_moodle(
@@ -450,14 +568,15 @@ def _background_login() -> None:
             ),
             timeout=90,
         )
-        print("[startup] ✓ Moodle login successful.")
+        push_terminal("LOGIN", f"✓ Moodle login successful")
+        print("[startup] ✓ Moodle login OK.")
     except Exception as exc:
+        push_terminal("ERROR", f"Moodle login failed: {exc}")
         print(f"[startup] ✗ Moodle login failed: {exc}")
-        print("[startup]   Opening login page for manual sign-in.")
         webbrowser.open("http://localhost:5000/login")
         return
 
-    # ── Step 3: Open browser now that everything is ready ─────────────────────
+    push_terminal("INFO", "All logins complete — downloader ready")
     print("[startup] ✓ All logins done — opening downloader.")
     webbrowser.open("http://localhost:5000/dashboard")
 
@@ -468,10 +587,8 @@ if __name__ == "__main__":
     database.init_db()
 
     if config.has_credentials():
-        # Both logins run in background; browser opens only after they succeed.
         threading.Thread(target=_background_login, daemon=True, name="auto-login").start()
     else:
-        # No credentials — open the login page straight away.
         print("[startup] Credentials missing in .env — opening login page.")
         threading.Timer(1.5, lambda: webbrowser.open("http://localhost:5000/login")).start()
 

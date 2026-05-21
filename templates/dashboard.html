@@ -3,7 +3,6 @@
 {% block title %}Dashboard — Moodle Downloader{% endblock %}
 
 {% block content %}
-<!-- Pass save_path to JS -->
 <span id="save-path-data" data-path="{{ save_path }}" style="display:none"></span>
 
 <div class="file-browser-wrap">
@@ -65,5 +64,31 @@
     </div>
   </div>
 
+  <!-- ── Terminal panel ── -->
+  <div class="terminal-panel" id="terminal-panel">
+    <div class="terminal-header" onclick="toggleTerminal()">
+      <span class="terminal-dot" id="terminal-dot"></span>
+      <span class="terminal-title">Terminal</span>
+      <button class="btn btn-ghost btn-xs" onclick="event.stopPropagation(); clearTerminal()">Clear</button>
+      <button class="btn btn-ghost btn-xs" onclick="event.stopPropagation(); toggleTerminal()">−</button>
+    </div>
+    <div class="terminal-body" id="terminal-body"></div>
+  </div>
+
+</div>
+
+<!-- ── File-exists modal ── -->
+<div class="modal-overlay" id="exists-modal">
+  <div class="modal-card">
+    <div class="modal-icon">⚠</div>
+    <h3>Files Already Exist</h3>
+    <p>The following files were found on disk. What would you like to do?</p>
+    <div class="modal-files-list" id="exists-modal-list"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm"   id="exists-cancel">Cancel</button>
+      <button class="btn btn-warning btn-sm" id="exists-skip">Skip Existing</button>
+      <button class="btn btn-accent btn-sm"  id="exists-redownload">Re-download All</button>
+    </div>
+  </div>
 </div>
 {% endblock %}

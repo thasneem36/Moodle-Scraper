@@ -87,16 +87,14 @@ class FileDownloader:
         google_cookies: dict[str, str],
         on_file_progress: Callable | None = None,
         on_file_complete: Callable | None = None,
+        on_terminal: Callable | None = None,
     ) -> None:
-        # Note: reset() is called by app.py before the thread is spawned.
-        # Do NOT call it here — it would clear a cancel that arrived between
-        # reset() and this coroutine actually starting.
         sem = asyncio.Semaphore(self.max_concurrent)
         base = Path(base_save_path)
         tasks = [
             self._bounded_download(
                 sem, info, base, cookies, google_cookies,
-                on_file_progress, on_file_complete
+                on_file_progress, on_file_complete, on_terminal
             )
             for info in file_list
         ]
@@ -113,7 +111,12 @@ class FileDownloader:
         google_cookies: dict[str, str],
         on_progress: Callable | None,
         on_complete: Callable | None,
+        on_terminal: Callable | None = None,
     ) -> None:
+        def _term(type_: str, msg: str):
+            if on_terminal:
+                on_terminal(type_, msg)
+
         async with sem:
             if self._cancelled:
                 if on_complete:
@@ -130,6 +133,12 @@ class FileDownloader:
             save_path = base / course / section / filename
             file_type = info.get("file_type", "FILE")
             _start    = [time.monotonic()]
+
+            # Notify if the file already exists on disk
+            if save_path.exists() and save_path.stat().st_size > 0:
+                _term("EXISTS", f"{info['name']} — file already exists on disk, re-downloading")
+
+            _term("DOWNLOAD", f"Starting: {info['name']}")
 
             def _prog(dl: int, total: int) -> None:
                 if not on_progress:
@@ -225,6 +234,19 @@ class FileDownloader:
                         saved_path = str(result)
                 except Exception as exc:
                     error_msg = str(exc)
+
+            # Terminal result notification
+            if success and not error_msg.startswith("saved_link") if error_msg else success:
+                size_str = ""
+                try:
+                    if saved_path and Path(saved_path).exists():
+                        b = Path(saved_path).stat().st_size
+                        size_str = f" ({b/1048576:.1f} MB)" if b >= 1048576 else f" ({b//1024} KB)"
+                except Exception:
+                    pass
+                _term("SUCCESS", f"✓ Downloaded: {info['name']}{size_str}")
+            elif error_msg and not error_msg.startswith("saved_link"):
+                _term("ERROR", f"Failed: {info['name']} — {error_msg}")
 
             if on_complete:
                 on_complete(info["name"], info["url"], success, error_msg, saved_path)

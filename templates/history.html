@@ -7,7 +7,7 @@
 
   <div class="history-header">
     <h2>Download History</h2>
-    <span class="history-count">{{ downloads|length }} records</span>
+    <span class="history-count">{{ downloads|length }}</span>
   </div>
 
   {% if downloads %}
@@ -36,7 +36,7 @@
         </td>
         <td class="td-name" title="{{ d.filename }}">{{ d.filename }}</td>
         <td>
-          <span class="type-badge" style="background:rgba(255,255,255,.07);
+          <span class="type-badge" style="background:rgba(255,255,255,.06);
                 color:var(--text-secondary);">{{ d.file_type or 'FILE' }}</span>
         </td>
         <td class="td-name" title="{{ d.course_name }}">{{ d.course_name }}</td>

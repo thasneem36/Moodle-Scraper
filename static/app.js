@@ -6,8 +6,10 @@ let allSections       = [];
 let activeFilter      = "ALL";
 let savePath          = "";
 let downloadESS       = null;
+let terminalESS       = null;
 let totalDownloads    = 0;
 let doneDownloads     = 0;
+const downloadedPaths = new Map(); // url → saved file path
 
 /* ── Type → badge color ─────────────────────────────────────────────────────── */
 const TYPE_COLORS = {
@@ -47,7 +49,6 @@ async function loadCourseList() {
       </div>`
     ).join("");
 
-    // If another page sent a pending course via sessionStorage, load it now
     const pending = sessionStorage.getItem("pendingCourse");
     if (pending && document.getElementById("file-scroll")) {
       sessionStorage.removeItem("pendingCourse");
@@ -55,18 +56,14 @@ async function loadCourseList() {
       loadCourse(c.id, c.url, c.name);
     }
   } catch (err) {
-    list.innerHTML = `<div class="course-loading" style="color:var(--danger)">
-      Error loading courses</div>`;
+    list.innerHTML = `<div class="course-loading" style="color:var(--danger)">Error loading courses</div>`;
   }
 }
 
-/* Click handler — works on any page */
 function courseClick(el) {
   if (document.getElementById("file-scroll")) {
-    // On dashboard: load inline
     loadCourse(el.dataset.id, el.dataset.url, el.dataset.name);
   } else {
-    // On other page: stash and navigate
     sessionStorage.setItem("pendingCourse", JSON.stringify({
       id:   el.dataset.id,
       url:  el.dataset.url,
@@ -161,15 +158,16 @@ function renderSections(sections) {
 
 /* ── File row HTML ──────────────────────────────────────────────────────────── */
 function fileRowHTML(f, si, fi) {
-  const ftype  = f.file_type || "FILE";
-  const color  = TYPE_COLORS[ftype] || "#5c6bc0";
-  const isDone = f.status === "done";
+  const ftype    = f.file_type || "FILE";
+  const color    = TYPE_COLORS[ftype] || "#5c6bc0";
   const hasBadge = f.status && f.status !== "unknown" && f.status !== "pending";
+  const isDone   = f.status === "done";
+  const navBtns  = isDone ? _navBtnsHTML(f.url) : "";
 
   return `
     <div class="file-row" data-type="${esc(ftype)}" id="fr-${urlKey(f.url)}">
       <input type="checkbox" class="file-cb" data-si="${si}" data-fi="${fi}"
-             ${isDone ? "disabled" : ""} onchange="updateSelectionCount()">
+             onchange="updateSelectionCount()">
       <span class="type-badge" style="background:${color}22;color:${color}">${esc(ftype)}</span>
       <span class="file-name"  title="${esc(f.name)}">${esc(f.name)}</span>
       ${f.size_estimate
@@ -177,7 +175,18 @@ function fileRowHTML(f, si, fi) {
         : `<span class="file-size"></span>`}
       <span class="status-badge status-${esc(f.status || "pending")}"
             id="sb-${urlKey(f.url)}">${hasBadge ? statusLabel(f.status) : ""}</span>
+      <div class="file-actions" id="fa-${urlKey(f.url)}">${navBtns}</div>
     </div>`;
+}
+
+function _navBtnsHTML(url) {
+  const path = downloadedPaths.get(url) || "";
+  if (!path) return "";
+  const isVideo = /\.(mp4|mkv|avi|mov|webm|m4v|flv|wmv)$/i.test(path);
+  const openLabel = isVideo ? "▶ Play" : "↗ Open";
+  return `
+    <button class="file-nav-btn" onclick="openFile('${esc(path)}','file')">${openLabel}</button>
+    <button class="file-nav-btn" onclick="openFile('${esc(path)}','folder')">📁 Folder</button>`;
 }
 
 /* ── Filter bar ─────────────────────────────────────────────────────────────── */
@@ -189,7 +198,6 @@ function buildFilterBar(typeCounts, total) {
     const b = document.createElement("button");
     b.className = "filter-btn" + (key === activeFilter ? " active" : "");
     b.textContent = count !== null ? `${label} (${count})` : label;
-    if (key !== "ALL") b.style.setProperty("--fc", TYPE_COLORS[key] || "#888");
     b.onclick = () => applyFilter(key);
     if (key !== "ALL" && activeFilter === key) b.style.background = TYPE_COLORS[key] || "#888";
     bar.appendChild(b);
@@ -265,13 +273,70 @@ function getSelectedFiles() {
   return selected;
 }
 
-/* ── Download ───────────────────────────────────────────────────────────────── */
+/* ── Download (with pre-check) ───────────────────────────────────────────────── */
 async function startDownloads() {
   const files = getSelectedFiles();
   if (!files.length) return;
 
-  totalDownloads = files.length;
+  // Mark all selected files as "exists" badge temporarily while checking
+  const btn = document.getElementById("dl-btn");
+  if (btn) btn.disabled = true;
+
+  // Check which files already exist on disk
+  let existingFiles = [];
+  try {
+    const res  = await fetch("/api/check-files", {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ files }),
+    });
+    const data = await res.json();
+    existingFiles = (data.files || []).filter(f => f.exists);
+  } catch (_) {
+    // If check-files fails, proceed anyway
+  }
+
+  // If some files already exist, ask the user
+  if (existingFiles.length > 0) {
+    const action = await showExistsDialog(existingFiles);
+    if (action === "cancel") {
+      if (btn) btn.disabled = false;
+      updateSelectionCount();
+      return;
+    }
+    if (action === "skip") {
+      // Deselect existing files
+      const existingUrls = new Set(existingFiles.map(f => f.url));
+      document.querySelectorAll(".file-cb:checked").forEach(cb => {
+        const si = parseInt(cb.dataset.si);
+        const fi = parseInt(cb.dataset.fi);
+        const sec = allSections[si];
+        const f   = sec && sec.files[fi];
+        if (f && existingUrls.has(f.url)) cb.checked = false;
+      });
+      const remaining = getSelectedFiles();
+      if (!remaining.length) {
+        if (btn) { btn.disabled = false; updateSelectionCount(); }
+        return;
+      }
+    }
+    // "redownload" → keep all selected as-is
+  }
+
+  const finalFiles = getSelectedFiles();
+  if (!finalFiles.length) {
+    if (btn) btn.disabled = false;
+    return;
+  }
+
+  totalDownloads = finalFiles.length;
   doneDownloads  = 0;
+
+  // Mark selected files with "Exists" badge if they were in existing list
+  existingFiles.forEach(ef => {
+    const sb = document.getElementById(`sb-${urlKey(ef.url)}`);
+    if (sb) { sb.className = "status-badge status-exists"; sb.textContent = "Exists"; }
+  });
 
   showProgressPanel();
   setProgressTitle("Preparing…");
@@ -279,14 +344,11 @@ async function startDownloads() {
   clearLog();
   setOverall(`0 of ${totalDownloads}`);
 
-  const btn = document.getElementById("dl-btn");
-  if (btn) btn.disabled = true;
-
   try {
     const res  = await fetch("/api/download/start", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ files }),
+      body:    JSON.stringify({ files: finalFiles }),
     });
     const data = await res.json();
     if (data.error) throw new Error(data.error);
@@ -297,6 +359,35 @@ async function startDownloads() {
   }
 }
 
+/* ── Exists dialog ───────────────────────────────────────────────────────────── */
+function showExistsDialog(existingFiles) {
+  return new Promise(resolve => {
+    const overlay = document.getElementById("exists-modal");
+    const list    = document.getElementById("exists-modal-list");
+    const btnRe   = document.getElementById("exists-redownload");
+    const btnSkip = document.getElementById("exists-skip");
+    const btnCanc = document.getElementById("exists-cancel");
+
+    if (!overlay) { resolve("redownload"); return; }
+
+    list.innerHTML = existingFiles.map(f => `<div>• ${esc(f.name)}</div>`).join("");
+    overlay.classList.add("visible");
+
+    const cleanup = (val) => {
+      overlay.classList.remove("visible");
+      btnRe.onclick = null;
+      btnSkip.onclick = null;
+      btnCanc.onclick = null;
+      resolve(val);
+    };
+
+    btnRe.onclick   = () => cleanup("redownload");
+    btnSkip.onclick = () => cleanup("skip");
+    btnCanc.onclick = () => cleanup("cancel");
+  });
+}
+
+/* ── SSE download progress ───────────────────────────────────────────────────── */
 function connectSSE() {
   if (downloadESS) { downloadESS.close(); downloadESS = null; }
   downloadESS = new EventSource("/api/download/progress");
@@ -323,9 +414,9 @@ function connectSSE() {
     if (d.type === "complete") {
       doneDownloads++;
       setOverall(`${doneDownloads} of ${totalDownloads}`);
-      updateFileStatus(d.url, d.status);
+      updateFileStatus(d.url, d.status, d.saved_path || "");
 
-      if (d.status === "done")       appendLog(`✓ ${d.filename}`, "log-ok");
+      if (d.status === "done")            appendLog(`✓ ${d.filename}`, "log-ok");
       else if (d.status === "saved_link") appendLog(`⊙ ${d.filename}  (saved as link)`, "log-link");
       else {
         appendLog(`✗ ${d.filename}`, "log-fail");
@@ -367,6 +458,11 @@ async function cancelDownload() {
 
 async function openFolder() {
   await fetch(`/open-folder?path=${encodeURIComponent(savePath || "")}`);
+}
+
+async function openFile(path, type) {
+  if (!path) return;
+  await fetch(`/api/open-file?path=${encodeURIComponent(path)}&type=${type}`);
 }
 
 /* ── Progress panel helpers ─────────────────────────────────────────────────── */
@@ -413,24 +509,83 @@ function clearLog() {
 }
 
 /* ── File status badge update ───────────────────────────────────────────────── */
-function updateFileStatus(url, status) {
+function updateFileStatus(url, status, savedPath) {
   const key = urlKey(url);
-  const sb  = document.getElementById(`sb-${key}`);
+
+  if (savedPath) downloadedPaths.set(url, savedPath);
+
+  const sb = document.getElementById(`sb-${key}`);
   if (sb) {
-    sb.className  = `status-badge status-${status}`;
+    sb.className   = `status-badge status-${status}`;
     sb.textContent = statusLabel(status);
   }
-  const row = document.getElementById(`fr-${key}`);
-  if (row && status === "done") {
-    const cb = row.querySelector(".file-cb");
-    if (cb) { cb.checked = false; cb.disabled = true; }
+
+  const fa = document.getElementById(`fa-${key}`);
+  if (fa && (status === "done" || status === "saved_link") && savedPath) {
+    fa.innerHTML = _navBtnsHTML(url);
   }
+}
+
+/* ── Terminal SSE ────────────────────────────────────────────────────────────── */
+function connectTerminal() {
+  const body = document.getElementById("terminal-body");
+  if (!body) return;
+  if (terminalESS) { terminalESS.close(); terminalESS = null; }
+
+  terminalESS = new EventSource("/api/terminal/stream");
+
+  terminalESS.onmessage = (e) => {
+    const d = JSON.parse(e.data);
+    if (d.type === "heartbeat") return;
+    appendTerminal(d.type, d.message, d.timestamp);
+  };
+
+  terminalESS.onerror = () => {
+    const dot = document.getElementById("terminal-dot");
+    if (dot) dot.classList.add("inactive");
+    // retry after 5s
+    setTimeout(() => { if (document.getElementById("terminal-body")) connectTerminal(); }, 5000);
+  };
+
+  terminalESS.onopen = () => {
+    const dot = document.getElementById("terminal-dot");
+    if (dot) dot.classList.remove("inactive");
+  };
+}
+
+function appendTerminal(type, message, ts) {
+  const body = document.getElementById("terminal-body");
+  if (!body) return;
+
+  const typeUpper = (type || "INFO").toUpperCase();
+  const line = document.createElement("div");
+  line.className = `term-line term-${typeUpper.toLowerCase()}`;
+  line.innerHTML = `
+    <span class="term-ts">${esc(ts || "")}</span>
+    <span class="term-type">[${esc(typeUpper)}]</span>
+    <span class="term-msg">${esc(message || "")}</span>`;
+  body.appendChild(line);
+
+  // Enforce max 200 lines
+  while (body.children.length > 200) body.removeChild(body.firstChild);
+
+  body.scrollTop = body.scrollHeight;
+}
+
+function clearTerminal() {
+  const body = document.getElementById("terminal-body");
+  if (body) body.innerHTML = "";
+}
+
+function toggleTerminal() {
+  const panel = document.getElementById("terminal-panel");
+  if (panel) panel.classList.toggle("collapsed");
 }
 
 /* ── Connect Google ─────────────────────────────────────────────────────────── */
 async function connectGoogle() {
-  const email = document.getElementById("google_email")?.value?.trim()  || "";
-  const pw    = document.getElementById("google_password")?.value || "";
+  const email  = document.getElementById("google_email")?.value?.trim() || "";
+  const pw     = document.getElementById("google_password")?.value || "";
   const btn    = document.getElementById("connect-google-btn");
   const status = document.getElementById("google-status");
 
@@ -475,6 +630,7 @@ function statusLabel(s) {
     failed:      "Failed",
     downloading: "In progress",
     saved_link:  "Saved link",
+    exists:      "Already Exists",
     pending:     "",
     unknown:     "",
   }[s] || s;
@@ -500,14 +656,16 @@ function togglePw(id) {
 
 /* ── Init ───────────────────────────────────────────────────────────────────── */
 document.addEventListener("DOMContentLoaded", () => {
-  // Always load the course list in the sidebar
   loadCourseList();
 
-  // Pick up save path from hidden element (dashboard only)
   const sp = document.getElementById("save-path-data");
   if (sp) savePath = sp.dataset.path || "";
 
-  // Ctrl+A selects all visible files (dashboard only)
+  // Start terminal SSE if on dashboard
+  if (document.getElementById("terminal-body")) {
+    connectTerminal();
+  }
+
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "a" && document.getElementById("file-scroll")) {
       e.preventDefault();
