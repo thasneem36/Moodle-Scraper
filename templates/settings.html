@@ -3,107 +3,320 @@
 {% block title %}Settings — Moodle Downloader{% endblock %}
 
 {% block content %}
-<div class="settings-wrap">
+<div class="settings-page">
 
-  {% if msg %}
-  <div class="alert alert-success" style="max-width:620px;">{{ msg }}</div>
-  {% endif %}
+  <!-- ── Sticky page header ── -->
+  <div class="settings-topbar">
+    <div class="settings-topbar-left">
+      <div class="settings-topbar-icon">⚙</div>
+      <div>
+        <div class="settings-topbar-title">Settings</div>
+        <div class="settings-topbar-sub">Configure your Moodle &amp; download preferences</div>
+      </div>
+    </div>
+    <div class="settings-topbar-actions">
+      {% if msg %}
+      <span class="settings-save-badge badge-ok">✓ Saved</span>
+      {% elif error %}
+      <span class="settings-save-badge badge-err">✗ Error</span>
+      {% endif %}
+      <button type="submit" form="settings-form" class="btn btn-accent">
+        💾 Save All Settings
+      </button>
+    </div>
+  </div>
+
+  <!-- ── Alerts ── -->
   {% if error %}
-  <div class="alert alert-danger" style="max-width:620px;">{{ error }}</div>
+  <div class="alert alert-danger settings-alert">{{ error }}</div>
   {% endif %}
 
-  <form method="post" action="{{ url_for('settings') }}">
+  <form id="settings-form" method="post" action="{{ url_for('settings') }}">
+  <div class="settings-body">
 
-    <!-- ── Moodle credentials ── -->
-    <div class="settings-card">
-      <div class="settings-card-header">
-        <div class="settings-card-icon">🎓</div>
-        <h2>Moodle Credentials</h2>
-      </div>
-      <p class="settings-hint">These are also saved to your <code>.env</code> file automatically.</p>
+    <!-- ══ LEFT COLUMN ══ -->
+    <div class="settings-col">
 
-      <div class="form-group">
-        <label>Moodle URL</label>
-        <input class="form-control" type="url" name="moodle_url"
-               value="{{ cfg.moodle_url }}" placeholder="https://lms.university.edu">
-      </div>
-      <div class="form-group">
-        <label>Username</label>
-        <input class="form-control" type="text" name="moodle_username"
-               value="{{ cfg.moodle_username }}" placeholder="your.username">
-      </div>
-      <div class="form-group">
-        <label>Password</label>
-        <div class="pw-wrap">
-          <input class="form-control" type="password" id="moodle_password" name="moodle_password"
-                 value="{{ cfg.moodle_password }}" placeholder="••••••••">
-          <button type="button" class="pw-toggle" onclick="togglePw('moodle_password')">👁</button>
+      <!-- ── Moodle Credentials ── -->
+      <div class="scard">
+        <div class="scard-header">
+          <div class="scard-icon" style="background:rgba(33,150,243,.12);border-color:rgba(33,150,243,.22);">🎓</div>
+          <div class="scard-header-text">
+            <div class="scard-title">Moodle Credentials</div>
+            <div class="scard-subtitle">LMS login details</div>
+          </div>
+          {% if cfg.moodle_url and cfg.moodle_username %}
+          <span class="scard-status-pill pill-ok">● Configured</span>
+          {% else %}
+          <span class="scard-status-pill pill-warn">○ Incomplete</span>
+          {% endif %}
+        </div>
+
+        <div class="sfield">
+          <label class="sfield-label">Moodle URL</label>
+          <input class="form-control" type="url" name="moodle_url"
+                 value="{{ cfg.moodle_url }}"
+                 placeholder="https://lms.university.edu">
+          <div class="sfield-hint">The root URL of your Moodle instance</div>
+        </div>
+
+        <div class="sfield-row">
+          <div class="sfield">
+            <label class="sfield-label">Username</label>
+            <input class="form-control" type="text" name="moodle_username"
+                   value="{{ cfg.moodle_username }}"
+                   placeholder="your.username" autocomplete="username">
+          </div>
+          <div class="sfield">
+            <label class="sfield-label">Password</label>
+            <div class="pw-wrap">
+              <input class="form-control" type="password" id="moodle_password"
+                     name="moodle_password" value="{{ cfg.moodle_password }}"
+                     placeholder="••••••••" autocomplete="current-password">
+              <button type="button" class="pw-toggle" onclick="togglePw('moodle_password')">👁</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Moodle test button + result -->
+        <div class="settings-row" style="margin-top:4px;">
+          <button type="button" class="btn btn-ghost btn-sm" id="test-moodle-btn"
+                  onclick="testMoodleConnection()">
+            🧪 Test Moodle
+          </button>
+        </div>
+        <div id="moodle-test-result" class="test-result-badge" style="display:none;"></div>
+
+        <div class="scard-note">
+          <span class="note-icon">ℹ</span>
+          Credentials are saved to your local <code>.env</code> file and used for
+          automatic login on startup.
         </div>
       </div>
-    </div>
 
-    <!-- ── Google account ── -->
-    <div class="settings-card">
-      <div class="settings-card-header">
-        <div class="settings-card-icon">🔑</div>
-        <h2>Google Account</h2>
-      </div>
-      <p class="settings-hint">
-        Required to download Google Drive recordings.
-        Credentials are saved to <code>.env</code> and used automatically on next startup.
-      </p>
+      <!-- ── Download Settings ── -->
+      <div class="scard">
+        <div class="scard-header">
+          <div class="scard-icon" style="background:rgba(76,175,80,.12);border-color:rgba(76,175,80,.22);">📥</div>
+          <div class="scard-header-text">
+            <div class="scard-title">Download Settings</div>
+            <div class="scard-subtitle">File storage &amp; performance</div>
+          </div>
+        </div>
 
-      <div id="google-status"
-           class="google-status {{ 'connected' if google_connected else 'disconnected' }}"
-           style="margin-bottom:16px;">
-        {{ '● Connected' if google_connected else '○ Not connected' }}
-      </div>
+        <div class="sfield">
+          <label class="sfield-label">Save Folder</label>
+          <div class="path-input-wrap">
+            <span class="path-prefix-icon">📁</span>
+            <input class="form-control path-input" type="text" name="save_path"
+                   value="{{ cfg.save_path }}"
+                   placeholder="~/Downloads/MoodleFiles">
+          </div>
+          <div class="sfield-hint">All downloaded files will be organised under this folder</div>
+        </div>
 
-      <div class="form-group">
-        <label>Google Email</label>
-        <input class="form-control" type="email" id="google_email" name="google_email"
-               value="{{ cfg.google_email }}" placeholder="you@gmail.com">
-      </div>
-      <div class="form-group">
-        <label>Google Password</label>
-        <div class="pw-wrap">
-          <input class="form-control" type="password" id="google_password" name="google_password"
-               value="{{ cfg.google_password }}" placeholder="••••••••">
-          <button type="button" class="pw-toggle" onclick="togglePw('google_password')">👁</button>
+        <div class="sfield">
+          <label class="sfield-label">Max Concurrent Downloads</label>
+          <div class="stepper-wrap">
+            <button type="button" class="stepper-btn" onclick="stepConcurrent(-1)">−</button>
+            <input class="form-control stepper-input" type="number"
+                   id="max_concurrent_downloads"
+                   name="max_concurrent_downloads"
+                   value="{{ cfg.max_concurrent_downloads }}"
+                   min="1" max="5" readonly>
+            <button type="button" class="stepper-btn" onclick="stepConcurrent(1)">+</button>
+          </div>
+          <div class="sfield-hint">1 = sequential &nbsp;·&nbsp; 3 = balanced &nbsp;·&nbsp; 5 = maximum speed</div>
+
+          <!-- Visual speed indicator -->
+          <div class="speed-indicator" id="speed-indicator">
+            <div class="speed-bar-track">
+              <div class="speed-bar-fill" id="speed-bar"
+                   style="width:{{ ((cfg.max_concurrent_downloads - 1) / 4 * 100)|int }}%"></div>
+            </div>
+            <span class="speed-label" id="speed-label">
+              {% set n = cfg.max_concurrent_downloads %}
+              {% if n == 1 %}Sequential{% elif n == 2 %}Gentle{% elif n == 3 %}Balanced{% elif n == 4 %}Fast{% else %}Max{% endif %}
+            </span>
+          </div>
         </div>
       </div>
 
-      <div class="settings-row">
-        <button type="button" class="btn btn-accent" id="connect-google-btn"
-                onclick="connectGoogle()">
-          Connect Google Account
-        </button>
-        <span class="settings-hint" style="margin:0;">Connects now without saving the form.</span>
-      </div>
-    </div>
+    </div><!-- /left col -->
 
-    <!-- ── Download settings ── -->
-    <div class="settings-card">
-      <div class="settings-card-header">
-        <div class="settings-card-icon">⚙</div>
-        <h2>Download Settings</h2>
+    <!-- ══ RIGHT COLUMN ══ -->
+    <div class="settings-col">
+
+      <!-- ── Google Drive Access ── -->
+      <div class="scard">
+        <div class="scard-header">
+          <div class="scard-icon" style="background:rgba(234,67,53,.1);border-color:rgba(234,67,53,.22);">🍪</div>
+          <div class="scard-header-text">
+            <div class="scard-title">Google Drive Access</div>
+            <div class="scard-subtitle">Via Chrome browser cookies</div>
+          </div>
+          <span id="google-status"
+                class="scard-status-pill {{ 'pill-ok' if google_connected else 'pill-warn' }}">
+            {{ '● Cookies loaded' if google_connected else '○ Not loaded' }}
+          </span>
+        </div>
+
+        <div id="cookie-status" class="test-result-badge {{ 'result-ok' if google_connected else '' }}"
+             style="{{ 'display:flex' if google_connected else 'display:none' }};">
+          {% if google_connected %}
+          ✓ Google cookies loaded from Chrome
+          {% endif %}
+        </div>
+
+        <!-- Action buttons -->
+        <div class="google-actions">
+          <button type="button" class="btn btn-accent btn-sm" id="refresh-cookies-btn"
+                  onclick="refreshCookies()">
+            🔄 Refresh Chrome Cookies
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="test-google-btn"
+                  onclick="testGoogleConnection()">
+            🧪 Test Auth
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" id="test-drive-btn"
+                  onclick="testDriveAccess()">
+            📁 Test Drive Access
+          </button>
+        </div>
+
+        <!-- Live test results -->
+        <div id="google-test-result" class="test-result-badge" style="display:none;"></div>
+        <div id="drive-test-result"  class="test-result-badge" style="display:none;"></div>
+
+        <!-- One-time setup instructions -->
+        <div class="scard-note" style="margin-top:10px;">
+          <span class="note-icon">⚙</span>
+          <strong>One-time setup required</strong> — Chrome v127+ encrypts cookies
+          with App Bound Encryption. To let the app read them, start Chrome once
+          with remote debugging enabled:
+          <ol style="margin:6px 0 6px 16px;padding:0;font-size:12px;line-height:1.8;">
+            <li>Click <strong>Create Desktop Shortcut</strong> below</li>
+            <li>Close Chrome completely (all windows)</li>
+            <li>Open Chrome using the new <em>Chrome (Moodle Debug)</em> shortcut</li>
+            <li>Log into your university Google account in that Chrome window</li>
+            <li>Click <strong>Refresh Chrome Cookies</strong> above</li>
+          </ol>
+          After that, always use the debug shortcut to open Chrome and
+          the app will read cookies silently on every startup.
+        </div>
+
+        <div style="margin-top:8px;">
+          <button type="button" class="btn btn-ghost btn-sm" id="create-shortcut-btn"
+                  onclick="createChromeShortcut()">
+            🖥 Create Desktop Shortcut
+          </button>
+          <div id="shortcut-result" class="test-result-badge" style="display:none;margin-top:6px;"></div>
+        </div>
       </div>
 
-      <div class="form-group">
-        <label>Save Folder</label>
-        <input class="form-control" type="text" name="save_path"
-               value="{{ cfg.save_path }}" placeholder="~/Downloads/MoodleFiles">
-      </div>
-      <div class="form-group">
-        <label>Max Concurrent Downloads (1–5)</label>
-        <input class="form-control" type="number" name="max_concurrent_downloads"
-               value="{{ cfg.max_concurrent_downloads }}" min="1" max="5"
-               style="max-width:100px;">
+      <!-- ── Status Summary ── -->
+      <div class="scard scard-summary">
+        <div class="scard-header" style="border:none;margin-bottom:0;padding-bottom:0;">
+          <div class="scard-icon" style="background:rgba(156,39,176,.12);border-color:rgba(156,39,176,.22);">📊</div>
+          <div class="scard-header-text">
+            <div class="scard-title">Current Status</div>
+            <div class="scard-subtitle">Live session overview</div>
+          </div>
+        </div>
+        <div class="status-grid">
+          <div class="status-grid-item">
+            <div class="status-grid-label">Moodle Session</div>
+            <div class="status-grid-value" id="ss-moodle">
+              {% if cfg.moodle_username %}
+              <span class="pill-dot ok"></span> {{ cfg.moodle_username }}
+              {% else %}
+              <span class="pill-dot off"></span> Not logged in
+              {% endif %}
+            </div>
+          </div>
+          <div class="status-grid-item">
+            <div class="status-grid-label">Google Cookies</div>
+            <div class="status-grid-value" id="ss-google">
+              {% if google_connected %}
+              <span class="pill-dot ok"></span> Loaded from Chrome
+              {% else %}
+              <span class="pill-dot off"></span> Not loaded
+              {% endif %}
+            </div>
+          </div>
+          <div class="status-grid-item">
+            <div class="status-grid-label">Save Path</div>
+            <div class="status-grid-value status-path" title="{{ cfg.save_path }}">
+              {{ cfg.save_path or '—' }}
+            </div>
+          </div>
+          <div class="status-grid-item">
+            <div class="status-grid-label">Max Downloads</div>
+            <div class="status-grid-value">
+              {{ cfg.max_concurrent_downloads }} concurrent
+            </div>
+          </div>
+        </div>
       </div>
 
-      <button type="submit" class="btn btn-accent">💾 Save All Settings</button>
-    </div>
+      <!-- ── Run All Tests ── -->
+      <div class="scard scard-test-all">
+        <div class="scard-header">
+          <div class="scard-icon" style="background:rgba(0,188,212,.1);border-color:rgba(0,188,212,.22);">▶</div>
+          <div class="scard-header-text">
+            <div class="scard-title">Run All Tests</div>
+            <div class="scard-subtitle">Moodle · Google Auth · Drive Access</div>
+          </div>
+          <button type="button" class="btn btn-accent btn-sm" id="run-all-tests-btn"
+                  onclick="runAllTests()">
+            ▶ Run All Tests
+          </button>
+        </div>
+
+        <div id="all-tests-result" style="display:none;"></div>
+
+        <p class="sfield-hint" style="margin-top:4px;">
+          Runs all three connection checks in sequence and shows a combined
+          pass / fail report. Use this to confirm the tool is fully operational
+          before starting a download session.
+        </p>
+      </div>
+
+    </div><!-- /right col -->
+
+  </div><!-- /settings-body -->
+
+  <!-- ── Bottom save bar ── -->
+  <div class="settings-bottom-bar">
+    <span class="settings-bottom-hint">
+      Changes are applied immediately after saving.
+    </span>
+    <button type="submit" class="btn btn-accent">
+      💾 Save All Settings
+    </button>
+  </div>
 
   </form>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+/* ── Stepper for concurrent downloads ── */
+function stepConcurrent(delta) {
+  const inp = document.getElementById("max_concurrent_downloads");
+  if (!inp) return;
+  let v = parseInt(inp.value, 10) + delta;
+  v = Math.max(1, Math.min(5, v));
+  inp.value = v;
+  updateSpeedIndicator(v);
+}
+
+function updateSpeedIndicator(v) {
+  const bar   = document.getElementById("speed-bar");
+  const label = document.getElementById("speed-label");
+  if (bar)   bar.style.width = ((v - 1) / 4 * 100) + "%";
+  if (label) label.textContent = ["Sequential","Gentle","Balanced","Fast","Max"][v - 1];
+}
+</script>
 {% endblock %}

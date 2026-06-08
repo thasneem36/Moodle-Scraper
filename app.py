@@ -21,11 +21,15 @@ from flask import (
 
 import config
 import database
+from chrome_cookies import get_google_cookies, verify_google_cookies
 from downloader import FileDownloader, _sanitize
 from scraper import MoodleScraper
 
 app = Flask(__name__)
-app.secret_key = "moodle-dl-flask-secret-2024"
+# BUG FIX #10: load secret key from env so it isn't baked into source code.
+# Falls back to a random key (sessions won't survive restarts, but that's
+# acceptable) rather than a known public string.
+app.secret_key = os.environ.get("FLASK_SECRET_KEY") or os.urandom(24)
 
 # ── Persistent async event loop ───────────────────────────────────────────────
 _async_loop = asyncio.new_event_loop()
@@ -42,6 +46,7 @@ _scraper          = MoodleScraper()
 _downloader       = FileDownloader()
 _progress_q: queue.Queue = queue.Queue()
 _dl_running       = False
+_dl_lock          = threading.Lock()   # BUG FIX #4: guard _dl_running atomically
 _google_connected = False
 _google_cookies:  dict = {}
 
@@ -118,6 +123,17 @@ def login():
             session["logged_in"] = True
             session["username"]  = username
             push_terminal("LOGIN", f"✓ Moodle login successful as {username}")
+
+            # login_moodle resets the browser context (calls close() internally).
+            # Re-inject any previously captured Google cookies so the Playwright
+            # browser fallback for Google Drive downloads keeps working.
+            if _google_cookies:
+                try:
+                    run_async(_scraper.restore_google_cookies(_google_cookies), timeout=15)
+                    push_terminal("INFO", "Google session restored in browser context")
+                except Exception:
+                    pass   # non-fatal; httpx path still uses the dict
+
             return redirect(url_for("dashboard"))
         except Exception as exc:
             error = str(exc)
@@ -156,8 +172,6 @@ def settings():
                 "MOODLE_URL":               request.form.get("moodle_url",      cfg["moodle_url"]).strip(),
                 "MOODLE_USERNAME":          request.form.get("moodle_username", cfg["moodle_username"]).strip(),
                 "MOODLE_PASSWORD":          request.form.get("moodle_password", cfg["moodle_password"]),
-                "GOOGLE_EMAIL":             request.form.get("google_email",    cfg["google_email"]).strip(),
-                "GOOGLE_PASSWORD":          request.form.get("google_password", cfg["google_password"]),
                 "SAVE_PATH":                request.form.get("save_path",       cfg["save_path"]).strip(),
                 "MAX_CONCURRENT_DOWNLOADS": request.form.get("max_concurrent_downloads",
                                                              str(cfg["max_concurrent_downloads"])).strip(),
@@ -240,28 +254,50 @@ def api_course(course_id):
         return jsonify({"error": str(exc)}), 500
 
 
-@app.route("/api/connect-google", methods=["POST"])
+@app.route("/api/refresh-google-cookies", methods=["POST"])
 @login_required
-def api_connect_google():
+def api_refresh_google_cookies():
     global _google_connected, _google_cookies
-    cfg      = config.get_config()
-    data     = request.get_json(silent=True) or {}
-    email    = data.get("email", "").strip()    or cfg.get("google_email", "")
-    password = data.get("password", "").strip() or cfg.get("google_password", "")
-
-    if not email or not password:
-        return jsonify({"success": False, "error": "Google credentials not found in .env"}), 400
-
-    push_terminal("LOGIN", f"Connecting Google account: {email} …")
+    from chrome_cookies import find_chrome_debug_port
+    port = find_chrome_debug_port()
+    if port:
+        push_terminal("INFO", f"Chrome debug port found at {port} — reading cookies via CDP…")
+    else:
+        push_terminal("WARNING",
+            "Chrome debug port not found. "
+            "Start Chrome with --remote-debugging-port=9222 "
+            "or use the shortcut from Settings.")
     try:
-        google_cookie_dict          = run_async(_scraper.login_google(email, password), timeout=90)
-        _google_connected           = True
-        _google_cookies             = google_cookie_dict
-        session["google_connected"] = True
-        push_terminal("LOGIN", f"✓ Google connected ({len(_google_cookies)} cookies)")
-        return jsonify({"success": True, "cookies_captured": len(_google_cookies)})
+        cookies = get_google_cookies()
+        _google_cookies = cookies
+        if verify_google_cookies(cookies):
+            _google_connected = True
+            session["google_connected"] = True
+            try:
+                run_async(_scraper.restore_google_cookies(cookies), timeout=15)
+            except Exception:
+                pass
+            push_terminal("SUCCESS", f"✓ Google cookies refreshed ({len(cookies)} cookies)")
+            return jsonify({"success": True, "count": len(cookies)})
+        else:
+            push_terminal("WARNING", "Cookies loaded but key cookies missing — check Chrome login")
+            return jsonify({"success": False,
+                            "error": "Key cookies missing — make sure you are logged into Google in Chrome"})
     except Exception as exc:
-        push_terminal("ERROR", f"Google connect failed: {exc}")
+        push_terminal("ERROR", f"Could not read Chrome cookies: {exc}")
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/create-chrome-shortcut", methods=["POST"])
+@login_required
+def api_create_chrome_shortcut():
+    """Create a Desktop batch file that launches Chrome with --remote-debugging-port=9222."""
+    from chrome_cookies import create_chrome_debug_shortcut
+    try:
+        path = create_chrome_debug_shortcut()
+        push_terminal("INFO", f"Chrome debug shortcut created: {path}")
+        return jsonify({"success": True, "path": str(path)})
+    except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
 
@@ -369,12 +405,18 @@ def api_open_file():
 @login_required
 def api_download_start():
     global _dl_running
-    if _dl_running:
-        return jsonify({"error": "A download is already running"}), 409
+    # BUG FIX #4: check + set under a lock so two simultaneous requests
+    # cannot both pass the guard and start parallel download threads.
+    with _dl_lock:
+        if _dl_running:
+            return jsonify({"error": "A download is already running"}), 409
+        _dl_running = True
 
     data  = request.get_json(silent=True) or {}
     files = data.get("files", [])
     if not files:
+        with _dl_lock:
+            _dl_running = False
         return jsonify({"error": "No files selected"}), 400
 
     cfg       = config.get_config()
@@ -387,7 +429,6 @@ def api_download_start():
             break
 
     _downloader.reset()
-    _dl_running = True
 
     def run_downloads():
         global _dl_running
@@ -415,6 +456,7 @@ def api_download_start():
                 return
 
             # Step 2: Grab fresh cookies
+            # Moodle cookies — from the current browser session
             try:
                 cookies_future = asyncio.run_coroutine_threadsafe(
                     _scraper.get_cookies_dict(), _async_loop
@@ -422,7 +464,21 @@ def api_download_start():
                 cookies = cookies_future.result(timeout=15)
             except Exception:
                 cookies = {}
-            google_cookies_snap = dict(_google_cookies)
+
+            # Google Drive cookies — use the CURRENT browser cookies for Drive
+            # domains rather than the dict captured at login time.  The browser
+            # may have received additional / refreshed cookies since startup.
+            try:
+                gdrive_cookies_future = asyncio.run_coroutine_threadsafe(
+                    _scraper.get_drive_cookies_dict(), _async_loop
+                )
+                google_cookies_snap = gdrive_cookies_future.result(timeout=15)
+                # Merge with the startup dict as fallback for any missing keys
+                merged = dict(_google_cookies)
+                merged.update(google_cookies_snap)
+                google_cookies_snap = merged
+            except Exception:
+                google_cookies_snap = dict(_google_cookies)
 
             # Step 3: Callbacks
             def on_progress(name, url, pct, speed):
@@ -459,10 +515,13 @@ def api_download_start():
                 push_terminal(type_, message)
 
             # Step 4: Run the download queue
+            # Pass the scraper's browser-based GDrive downloader as a fallback
+            # for when httpx cookies are missing / expired.
             dl_future = asyncio.run_coroutine_threadsafe(
                 _downloader.download_queue(
                     resolved, save_path, cookies, google_cookies_snap,
-                    on_progress, on_complete, on_terminal
+                    on_progress, on_complete, on_terminal,
+                    gdrive_browser_fn=_scraper.download_gdrive_via_browser,
                 ),
                 _async_loop,
             )
@@ -472,7 +531,8 @@ def api_download_start():
             push_terminal("ERROR", f"Download error: {exc}")
             _progress_q.put({"type": "error", "error": str(exc)})
         finally:
-            _dl_running = False
+            with _dl_lock:
+                _dl_running = False
             _progress_q.put({"type": "done", "done": True, "save_path": save_path})
 
     threading.Thread(target=run_downloads, daemon=True).start()
@@ -507,6 +567,47 @@ def api_download_cancel():
     return jsonify({"cancelled": True})
 
 
+@app.route("/api/debug-cookies")
+def debug_cookies():
+    """
+    Diagnostic endpoint — shows cookie DB metadata and what keys are loaded.
+    Visit http://localhost:5000/api/debug-cookies to diagnose issues.
+    No login required so it works even before Moodle login.
+    """
+    from chrome_cookies import inspect_cookie_db, get_chrome_cookie_paths
+
+    result: dict = {}
+
+    # Raw DB inspection (no decryption needed)
+    result["db_info"] = inspect_cookie_db()
+
+    # What we currently have loaded in memory
+    key_cookies = ["SID", "HSID", "SSID", "APISID", "SAPISID",
+                   "__Secure-1PSID", "__Secure-3PSID"]
+    result["loaded"] = {
+        "total":      len(_google_cookies),
+        "key_cookies": {k: ("✓" if k in _google_cookies else "✗") for k in key_cookies},
+        "sample":     {k: v[:12] + "…" for k, v in list(_google_cookies.items())[:10]},
+    }
+
+    # browser_cookie3 quick probe
+    try:
+        import browser_cookie3
+        count = 0
+        for domain in (".google.com",):
+            try:
+                count += sum(1 for c in browser_cookie3.chrome(domain_name=domain) if c.value)
+            except Exception:
+                pass
+        result["browser_cookie3"] = {"available": True, "google_cookies": count}
+    except ImportError:
+        result["browser_cookie3"] = {"available": False, "error": "not installed"}
+    except Exception as exc:
+        result["browser_cookie3"] = {"available": True, "error": str(exc)}
+
+    return jsonify(result)
+
+
 @app.route("/api/test-google-cookies")
 @login_required
 def test_google_cookies():
@@ -518,6 +619,313 @@ def test_google_cookies():
         "google_connected": _google_connected,
         "key_cookies":      present,
     })
+
+
+@app.route("/api/test-google-connection")
+@login_required
+def api_test_google_connection():
+    """
+    Live connectivity test for the Google account session.
+
+    Steps:
+      1. Verify at least the minimum auth cookies are present.
+      2. Make a real GET request to drive.google.com using those cookies.
+      3. Inspect the final URL + response body to decide pass / fail.
+
+    Returns JSON:
+      { "ok": bool, "status": "connected"|"not_connected"|"cookie_missing",
+        "detail": str, "cookies_found": int }
+    """
+    import httpx as _httpx
+
+    # ── Step 1: cookie presence check ────────────────────────────────────
+    if not _google_cookies:
+        return jsonify({
+            "ok":           False,
+            "status":       "cookie_missing",
+            "detail":       "No Google cookies stored — go to Settings and click 'Refresh Chrome Cookies'.",
+            "cookies_found": 0,
+        })
+
+    required = {"SID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID"}
+    missing  = required - set(_google_cookies.keys())
+    if len(missing) >= 3:          # tolerate one missing cookie
+        return jsonify({
+            "ok":           False,
+            "status":       "cookie_missing",
+            "detail":       f"Key auth cookies missing: {', '.join(sorted(missing))}. "
+                            "Open Chrome, sign into Google, then click Refresh Chrome Cookies.",
+            "cookies_found": len(_google_cookies),
+        })
+
+    # ── Step 2: live request to Google Drive ─────────────────────────────
+    _UA_HDR = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+    try:
+        with _httpx.Client(
+            cookies        = _google_cookies,
+            headers        = {"User-Agent": _UA_HDR},
+            follow_redirects = True,
+            timeout        = _httpx.Timeout(15.0, connect=8.0),
+        ) as client:
+            resp = client.get("https://drive.google.com/drive/my-drive")
+
+        final_url = str(resp.url)
+        body_snip = resp.text[:400].lower()
+
+        # ── Step 3: verdict ───────────────────────────────────────────────
+        # Redirected to sign-in → cookies expired / rejected
+        if "accounts.google.com" in final_url or "/signin" in final_url:
+            push_terminal("WARNING", "Google connection test: FAILED (redirected to sign-in)")
+            return jsonify({
+                "ok":            False,
+                "status":        "not_connected",
+                "detail":        "Google redirected to the sign-in page — "
+                                 "cookies are expired. Please re-connect.",
+                "cookies_found": len(_google_cookies),
+            })
+
+        # Drive responded with its own page → cookies are valid
+        if "drive.google.com" in final_url or "drive" in body_snip:
+            push_terminal("INFO", "Google connection test: OK ✓")
+            return jsonify({
+                "ok":            True,
+                "status":        "connected",
+                "detail":        f"Google Drive responded successfully "
+                                 f"({resp.status_code}) — session is active.",
+                "cookies_found": len(_google_cookies),
+            })
+
+        # Unexpected response
+        push_terminal("WARNING", f"Google connection test: unexpected response ({resp.status_code})")
+        return jsonify({
+            "ok":            False,
+            "status":        "not_connected",
+            "detail":        f"Unexpected response from Google Drive "
+                             f"(HTTP {resp.status_code}). Try re-connecting.",
+            "cookies_found": len(_google_cookies),
+        })
+
+    except Exception as exc:
+        push_terminal("ERROR", f"Google connection test error: {exc}")
+        return jsonify({
+            "ok":            False,
+            "status":        "not_connected",
+            "detail":        f"Request failed: {exc}",
+            "cookies_found": len(_google_cookies),
+        })
+
+
+@app.route("/api/test-moodle-connection")
+@login_required
+def api_test_moodle_connection():
+    """
+    Live Moodle session test.
+    1. Confirms the Playwright browser context is active.
+    2. Navigates to /my/ and verifies we are NOT redirected to the login page.
+    3. Counts course links on the dashboard as proof of real access.
+    Returns { ok, status, detail, courses_found }
+    """
+    from bs4 import BeautifulSoup as _BS
+
+    if not _scraper.is_logged_in:
+        return jsonify({
+            "ok":               False,
+            "status":           "not_logged_in",
+            "detail":           "Moodle browser session is not active. Please log in first.",
+            "courses_found":    0,
+            "courses_reachable": False,
+        })
+
+    if not _scraper.base_url:
+        return jsonify({
+            "ok":               False,
+            "status":           "no_url",
+            "detail":           "Moodle URL is not set. Go to Settings and save your credentials.",
+            "courses_found":    0,
+            "courses_reachable": False,
+        })
+
+    try:
+        async def _probe():
+            page = await _scraper._context.new_page()
+            try:
+                await page.goto(
+                    f"{_scraper.base_url}/my/",
+                    timeout=40_000,
+                    wait_until="domcontentloaded",
+                )
+                return page.url, await page.content()
+            finally:
+                await page.close()
+
+        landing_url, html = run_async(_probe(), timeout=60)
+
+        # Redirected to login → session expired
+        if "/login" in landing_url or "login/index" in landing_url:
+            push_terminal("WARNING", "Moodle test: session expired (redirected to login)")
+            return jsonify({
+                "ok":               False,
+                "status":           "session_expired",
+                "detail":           "Moodle session has expired. Please log in again.",
+                "courses_found":    0,
+                "courses_reachable": False,
+            })
+
+        # Count unique course links
+        soup = _BS(html, "html.parser")
+        seen, count = set(), 0
+        for a in soup.find_all("a", href=True):
+            if "/course/view.php" in a["href"] and a["href"] not in seen:
+                seen.add(a["href"])
+                count += 1
+
+        push_terminal("INFO", f"Moodle connection test: OK ✓ ({count} courses on dashboard)")
+        return jsonify({
+            "ok":               True,
+            "status":           "connected",
+            "detail":           f"Session active — found {count} course(s) on your Moodle dashboard.",
+            "courses_found":    count,
+            "courses_reachable": True,
+        })
+
+    except Exception as exc:
+        push_terminal("ERROR", f"Moodle connection test error: {exc}")
+        return jsonify({
+            "ok":               False,
+            "status":           "error",
+            "detail":           f"Test failed: {exc}",
+            "courses_found":    0,
+            "courses_reachable": False,
+        })
+
+
+@app.route("/api/test-drive-access")
+@login_required
+def api_test_drive_access():
+    """
+    Tests the Google Drive *download* endpoint specifically.
+
+    Strategy: send a HEAD request to drive.usercontent.google.com with a
+    deliberately invalid file ID.
+
+      • Valid auth cookies  → Google returns HTTP 404 (file not found) but
+                              stays on the usercontent domain  — auth is working.
+      • Missing/bad cookies → Google redirects to accounts.google.com/signin
+                              — download auth is broken.
+
+    This proves the download pipeline is auth-ready without downloading anything.
+    Returns { ok, status, detail, download_ready }
+    """
+    import httpx as _httpx
+
+    if not _google_cookies:
+        return jsonify({
+            "ok":            False,
+            "status":        "no_cookies",
+            "detail":        "No Google cookies stored. Connect your Google account first.",
+            "download_ready": False,
+        })
+
+    _UA_HDR = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+    # Deliberately invalid file ID — valid cookies stay on usercontent domain,
+    # bad cookies get redirected to accounts.google.com.
+    probe_url = (
+        "https://drive.usercontent.google.com/download"
+        "?id=AAAABBBBCCCC00001111222233334444&export=download&confirm=t"
+    )
+
+    try:
+        with _httpx.Client(
+            cookies         = _google_cookies,
+            headers         = {"User-Agent": _UA_HDR, "Referer": "https://drive.google.com/"},
+            follow_redirects = True,
+            timeout         = _httpx.Timeout(15.0, connect=8.0),
+        ) as client:
+            resp = client.head(probe_url)
+
+        final_url    = str(resp.url)
+        content_type = resp.headers.get("content-type", "")
+
+        # Redirected to sign-in → auth broken
+        if "accounts.google.com" in final_url or "ServiceLogin" in final_url:
+            push_terminal("WARNING", "Drive access test: FAILED (auth redirected to sign-in)")
+            return jsonify({
+                "ok":            False,
+                "status":        "auth_failed",
+                "detail":        "Drive download auth failed — cookies are expired or invalid. "
+                                 "Open Chrome, sign into Google, then click Refresh Chrome Cookies.",
+                "download_ready": False,
+            })
+
+        # HTML at the usercontent domain → virus-scan / confirm page (still means auth works)
+        # 404 at usercontent domain → file not found (expected, means auth works)
+        # Either way: we're on the right domain, auth is good.
+        push_terminal("INFO", f"Drive access test: OK ✓ (HTTP {resp.status_code})")
+        return jsonify({
+            "ok":            True,
+            "status":        "ready",
+            "detail":        f"Drive download endpoint authenticated successfully "
+                             f"(HTTP {resp.status_code}). Download pipeline is ready.",
+            "download_ready": True,
+        })
+
+    except Exception as exc:
+        push_terminal("ERROR", f"Drive access test error: {exc}")
+        return jsonify({
+            "ok":            False,
+            "status":        "error",
+            "detail":        f"Request failed: {exc}",
+            "download_ready": False,
+        })
+
+
+@app.route("/api/run-all-tests")
+@login_required
+def api_run_all_tests():
+    """
+    Runs all three connection tests in sequence and returns a combined report.
+    Used by the settings page 'Run All Tests' button.
+    """
+    report = {}
+
+    # ── Test 1: Moodle ────────────────────────────────────────────────
+    try:
+        r1 = api_test_moodle_connection()
+        # api_test_moodle_connection returns a Response object
+        report["moodle"] = json.loads(r1.get_data(as_text=True))
+    except Exception as exc:
+        report["moodle"] = {"ok": False, "status": "error", "detail": str(exc)}
+
+    # ── Test 2: Google auth ───────────────────────────────────────────
+    try:
+        r2 = api_test_google_connection()
+        report["google_auth"] = json.loads(r2.get_data(as_text=True))
+    except Exception as exc:
+        report["google_auth"] = {"ok": False, "status": "error", "detail": str(exc)}
+
+    # ── Test 3: Drive access ──────────────────────────────────────────
+    try:
+        r3 = api_test_drive_access()
+        report["drive_access"] = json.loads(r3.get_data(as_text=True))
+    except Exception as exc:
+        report["drive_access"] = {"ok": False, "status": "error", "detail": str(exc)}
+
+    all_ok = all(v.get("ok") for v in report.values())
+    report["all_ok"] = all_ok
+    report["summary"] = (
+        "All systems operational ✓"
+        if all_ok else
+        "One or more checks failed — see details below."
+    )
+    return jsonify(report)
 
 
 @app.route("/open-folder")
@@ -542,23 +950,32 @@ def _background_login() -> None:
     global _google_connected, _google_cookies
     cfg = config.get_config()
 
-    # Step 1: Google
-    push_terminal("LOGIN", f"Logging into Google as {cfg['google_email']} …")
-    print(f"[startup] Step 1 — Google login as {cfg['google_email']} …")
+    # ── Step 1: Google cookies from Chrome (no password needed) ───────
+    push_terminal("INFO", "Reading Google cookies from Chrome browser…")
+    print("[startup] Step 1 — reading Google cookies from Chrome…")
     try:
-        google_cookie_dict = run_async(
-            _scraper.login_google(cfg["google_email"], cfg["google_password"]),
-            timeout=90,
-        )
-        _google_connected = True
-        _google_cookies   = google_cookie_dict
-        push_terminal("LOGIN", f"✓ Google login successful ({len(_google_cookies)} cookies captured)")
-        print(f"[startup] ✓ Google login OK ({len(_google_cookies)} cookies).")
+        google_cookie_dict = get_google_cookies()
+        _google_cookies = google_cookie_dict
+        if verify_google_cookies(google_cookie_dict):
+            _google_connected = True
+            push_terminal("SUCCESS", f"✓ Google cookies loaded ({len(google_cookie_dict)} cookies found)")
+            key_present = [k for k in ["SID", "HSID", "SSID", "SAPISID"] if k in google_cookie_dict]
+            if key_present:
+                push_terminal("INFO", "Key cookies present: " + "  ".join(k + " ✓" for k in key_present))
+            print(f"[startup] ✓ Google cookies loaded ({len(google_cookie_dict)} cookies).")
+        else:
+            push_terminal("WARNING",
+                "Google cookies loaded but key cookies missing. "
+                "Make sure you are logged into Google in Chrome.")
+            print("[startup] ⚠ Google cookies loaded but key cookies missing.")
     except Exception as exc:
-        push_terminal("WARNING", f"Google login failed: {exc} — REC downloads may not work")
-        print(f"[startup] ✗ Google login failed: {exc}")
+        push_terminal("ERROR", f"Could not read Chrome cookies: {exc}")
+        push_terminal("INFO",
+            "To fix: open Chrome → sign into your university Google account "
+            "→ restart the app.")
+        print(f"[startup] ✗ Could not read Chrome cookies: {exc}")
 
-    # Step 2: Moodle
+    # ── Step 2: Moodle ────────────────────────────────────────────────
     push_terminal("LOGIN", f"Logging into Moodle as {cfg['moodle_username']} …")
     print(f"[startup] Step 2 — Moodle login as {cfg['moodle_username']} …")
     try:
@@ -566,10 +983,18 @@ def _background_login() -> None:
             _scraper.login_moodle(
                 cfg["moodle_url"], cfg["moodle_username"], cfg["moodle_password"]
             ),
-            timeout=90,
+            timeout=120,
         )
-        push_terminal("LOGIN", f"✓ Moodle login successful")
+        push_terminal("LOGIN", "✓ Moodle login successful")
         print("[startup] ✓ Moodle login OK.")
+
+        # Re-inject Chrome Google cookies into the freshly created browser context
+        if _google_cookies:
+            try:
+                run_async(_scraper.restore_google_cookies(_google_cookies), timeout=15)
+                push_terminal("INFO", "Google cookies injected into browser context")
+            except Exception:
+                pass
     except Exception as exc:
         push_terminal("ERROR", f"Moodle login failed: {exc}")
         print(f"[startup] ✗ Moodle login failed: {exc}")

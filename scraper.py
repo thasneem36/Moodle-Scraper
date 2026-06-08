@@ -100,12 +100,22 @@ class MoodleScraper:
         parsed = urlparse(moodle_url.rstrip("/"))
         self.base_url = f"{parsed.scheme}://{parsed.netloc}"
 
-        await self.close()          # fresh browser for each login
+        # Close and reopen the browser for a clean Moodle session.
+        # IMPORTANT: caller is responsible for re-injecting Google cookies
+        # afterwards if needed (see restore_google_cookies in app.py).
+        await self.close()
         await self._ensure_started()
 
         page = await self._context.new_page()
         try:
-            await page.goto(f"{self.base_url}/login/index.php", timeout=30_000)
+            # Use domcontentloaded (not "load") so we don't wait for every
+            # image/script/font on slow university networks.
+            # Timeout raised to 60 s for poor connections.
+            await page.goto(
+                f"{self.base_url}/login/index.php",
+                timeout=60_000,
+                wait_until="domcontentloaded",
+            )
             await page.fill("#username", username)
             await page.fill("#password", password)
             await page.click("#loginbtn")
@@ -115,7 +125,7 @@ class MoodleScraper:
                 await page.wait_for_selector(
                     "[data-key='logout'], a[href*='logout'], .usermenu, "
                     "#user-menu-toggle, .userbutton",
-                    timeout=25_000,
+                    timeout=35_000,
                 )
             except Exception:
                 if "login" in page.url:
@@ -129,50 +139,36 @@ class MoodleScraper:
         finally:
             await page.close()
 
-    # ── Google login (same browser context as Moodle) ─────────────────
+    # ── Re-inject cookies into the current browser context ────────────
+    # Call this after login_moodle when you want to restore a Google
+    # session that was wiped by the close() inside login_moodle.
 
-    async def login_google(self, email: str, password: str) -> dict:
-        await self._ensure_started()
-        page = await self._context.new_page()
+    async def restore_google_cookies(self, google_cookie_dict: dict) -> None:
+        """
+        Re-add Google auth cookies to the current Playwright context so that
+        download_gdrive_via_browser() can use the authenticated session.
+        Called by app.py after every login_moodle() that resets the context.
+        """
+        if not google_cookie_dict or not self._context:
+            return
+        from playwright.async_api import Error as _PWError
+        domains = [
+            "google.com", "drive.google.com",
+            "drive.usercontent.google.com", "accounts.google.com",
+        ]
+        cookies_to_add = []
+        for name, value in google_cookie_dict.items():
+            for domain in domains:
+                cookies_to_add.append({
+                    "name":   name,
+                    "value":  value,
+                    "domain": f".{domain}",
+                    "path":   "/",
+                })
         try:
-            await page.goto(
-                "https://accounts.google.com/signin/v2/identifier",
-                timeout=30_000,
-            )
-            await page.fill('input[type="email"]', email)
-            # click Next
-            await page.click(
-                "#identifierNext button, [data-primary-action-label] button, "
-                "button:has-text('Next')"
-            )
-            await page.wait_for_timeout(2_000)
-
-            await page.fill('input[type="password"], input[name="Passwd"]', password)
-            await page.click(
-                "#passwordNext button, [data-primary-action-label] button, "
-                "button:has-text('Next')"
-            )
-            await page.wait_for_timeout(4_000)
-
-            # Extract cookies from every Google domain that Drive needs
-            cookies_list = await self._context.cookies([
-                "https://google.com",
-                "https://drive.google.com",
-                "https://drive.usercontent.google.com",
-                "https://accounts.google.com",
-            ])
-            google_cookie_dict = {c["name"]: c["value"] for c in cookies_list}
-
-            # Verify that real auth cookies landed
-            if "SID" not in google_cookie_dict and "SAPISID" not in google_cookie_dict:
-                raise Exception(
-                    "Google auth cookies not found — login may have failed. "
-                    "Check your Google credentials in Settings."
-                )
-
-            return google_cookie_dict
-        finally:
-            await page.close()
+            await self._context.add_cookies(cookies_to_add)
+        except _PWError:
+            pass  # non-fatal — browser fallback may still work partially
 
     # ── Courses ────────────────────────────────────────────────────────
 
@@ -180,7 +176,9 @@ class MoodleScraper:
         await self._ensure_started()
         page = await self._context.new_page()
         try:
-            await page.goto(f"{self.base_url}/my/", timeout=30_000)
+            # BUG FIX #7: raised from 30 s — slow university networks need more
+            await page.goto(f"{self.base_url}/my/", timeout=60_000,
+                            wait_until="domcontentloaded")
             await page.wait_for_load_state("domcontentloaded")
             content = await page.content()
         finally:
@@ -216,7 +214,8 @@ class MoodleScraper:
         await self._ensure_started()
         page = await self._context.new_page()
         try:
-            await page.goto(course_url, timeout=30_000)
+            # BUG FIX #7: raised from 30 s
+            await page.goto(course_url, timeout=60_000, wait_until="domcontentloaded")
             await page.wait_for_load_state("domcontentloaded")
             content = await page.content()
         finally:
@@ -384,12 +383,164 @@ class MoodleScraper:
         finally:
             await page.close()
 
+    # ── Google Drive download via authenticated browser ───────────────
+
+    async def download_gdrive_via_browser(self, file_id: str, save_path) -> object:
+        """
+        Download a Google Drive file using the already-authenticated Playwright
+        browser context.
+
+        Three-stage strategy that handles every page Google can show:
+
+          Stage 1 — Direct download (most files <25 MB)
+            Navigate inside expect_download with a SHORT timeout (8 s).
+            If the server sends Content-Disposition:attachment the event fires
+            immediately and we're done.
+
+          Stage 2 — Virus-scan / large-file warning page
+            Google shows an HTML confirmation page for files it cannot scan
+            (lecture recordings are always large).  The page contains a
+            "Download anyway" link.  We find it, click it, and then capture
+            the download event with a LONG timeout (120 s).
+
+          Stage 3 — Sign-in redirect
+            If the browser ended up on accounts.google.com we raise a clear
+            error immediately instead of hanging.
+        """
+        from pathlib import Path as _Path
+        save_path = _Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+
+        await self._ensure_started()
+
+        download_url = (
+            f"https://drive.usercontent.google.com/download"
+            f"?id={file_id}&export=download&authuser=0&confirm=t"
+        )
+
+        page = await self._context.new_page()
+        try:
+            # ── Stage 1: try direct download (short window) ───────────────
+            # For files served straight as binary the browser fires the
+            # download event within a second or two of the first byte.
+            direct_download = None
+            try:
+                async with page.expect_download(timeout=8_000) as dl_info:
+                    await page.goto(
+                        download_url, timeout=20_000, wait_until="commit"
+                    )
+                direct_download = await dl_info.value
+            except Exception:
+                pass  # landed on an HTML page — move to Stage 2
+
+            if direct_download:
+                return await self._save_playwright_download(
+                    direct_download, save_path
+                )
+
+            # ── Stage 2 / 3: inspect the landing page ────────────────────
+            current_url = page.url
+
+            # Stage 3 — sign-in redirect → fail fast
+            if any(
+                x in current_url
+                for x in ("accounts.google.com", "ServiceLogin", "/signin")
+            ):
+                raise ValueError(
+                    "Google Drive download: browser session has no Google cookies. "
+                    "Open Settings → click Refresh Chrome Cookies, then retry."
+                )
+
+            # Stage 2 — virus-scan / large-file warning page.
+            # Google's confirmation page has an anchor whose href contains
+            # 'confirm=' or whose id is 'uc-download-link'.
+            # We also try the download form action directly.
+            _CONFIRM_SELECTORS = [
+                "a#uc-download-link",
+                "a[href*='confirm=']",
+                "form#downloadForm a",
+                "#download-form a",
+                "a[href*='&confirm=t']",
+                "a[href*='export=download']",
+            ]
+
+            clicked_download = None
+            for sel in _CONFIRM_SELECTORS:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.count() > 0:
+                        # Found the confirm link — click it and wait for download
+                        async with page.expect_download(timeout=120_000) as dl_info2:
+                            await loc.click()
+                        clicked_download = await dl_info2.value
+                        break
+                except Exception:
+                    continue
+
+            if clicked_download:
+                return await self._save_playwright_download(
+                    clicked_download, save_path
+                )
+
+            # Last resort: navigate to the /uc export URL which sometimes
+            # bypasses the confirmation page entirely.
+            try:
+                uc_url = (
+                    f"https://drive.google.com/uc"
+                    f"?id={file_id}&export=download&confirm=t"
+                )
+                async with page.expect_download(timeout=60_000) as dl_info3:
+                    await page.goto(uc_url, timeout=20_000, wait_until="commit")
+                last_dl = await dl_info3.value
+                return await self._save_playwright_download(last_dl, save_path)
+            except Exception as exc_uc:
+                raise ValueError(
+                    f"Google Drive browser download failed on all strategies. "
+                    f"Last URL: {page.url}. "
+                    f"Hint: the file may require re-authentication. "
+                    f"Go to Settings → click Refresh Chrome Cookies and retry. "
+                    f"(Internal: {exc_uc})"
+                )
+
+        finally:
+            await page.close()
+
+    async def _save_playwright_download(self, download, save_path) -> object:
+        """Save a Playwright Download object to disk, honouring the
+        server-suggested filename when our path has no extension."""
+        from pathlib import Path as _Path
+        save_path = _Path(save_path)
+        suggested = download.suggested_filename
+        if suggested and "." in suggested and "." not in save_path.name:
+            save_path = save_path.parent / suggested
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        await download.save_as(str(save_path))
+        return save_path
+
     # ── All cookies (for httpx downloader) ────────────────────────────
 
     async def get_cookies_dict(self) -> dict:
         if not self._context:
             return {}
         cookies_list = await self._context.cookies()
+        return {c["name"]: c["value"] for c in cookies_list}
+
+    async def get_drive_cookies_dict(self) -> dict:
+        """
+        Return the CURRENT cookies the browser holds for Google Drive domains.
+        This is fresher than the _google_cookies dict captured at login time
+        and includes any cookies added by subsequent Google navigations.
+        Used to give httpx the most up-to-date auth before falling back to
+        the full browser download.
+        """
+        if not self._context:
+            return {}
+        cookies_list = await self._context.cookies([
+            "https://google.com",
+            "https://drive.google.com",
+            "https://drive.usercontent.google.com",
+            "https://accounts.google.com",
+        ])
         return {c["name"]: c["value"] for c in cookies_list}
 
 

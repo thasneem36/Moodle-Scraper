@@ -10,6 +10,7 @@ let terminalESS       = null;
 let totalDownloads    = 0;
 let doneDownloads     = 0;
 const downloadedPaths = new Map(); // url → saved file path
+const failedFiles     = new Map(); // url → full file-info object (for retry)
 
 /* ── Type → badge color ─────────────────────────────────────────────────────── */
 const TYPE_COLORS = {
@@ -189,6 +190,76 @@ function _navBtnsHTML(url) {
     <button class="file-nav-btn" onclick="openFile('${esc(path)}','folder')">📁 Folder</button>`;
 }
 
+function _retryBtnHTML(url) {
+  return `<button class="file-nav-btn file-retry-btn" onclick="retryFile('${esc(url)}')">↺ Retry</button>`;
+}
+
+/* ── Look up file info from the current section tree by URL ─────────────────── */
+function _getFileInfo(url) {
+  for (const sec of allSections) {
+    for (const f of sec.files) {
+      if (f.url === url) {
+        return { ...f, course_name: currentCourseName, section_name: sec.section_name };
+      }
+    }
+  }
+  return null;
+}
+
+/* ── Retry a single failed file ─────────────────────────────────────────────── */
+async function retryFile(url) {
+  const info = failedFiles.get(url) || _getFileInfo(url);
+  if (!info) { appendLog("Cannot retry — file info not found.", "log-fail"); return; }
+  await _startRetry([info]);
+}
+
+/* ── Retry all currently failed files ──────────────────────────────────────── */
+async function retryAllFailed() {
+  const files = [...failedFiles.values()].filter(Boolean);
+  if (!files.length) return;
+  await _startRetry(files);
+}
+
+async function _startRetry(files) {
+  if (!files.length) return;
+
+  // Mark those rows as "pending" visually before starting
+  files.forEach(f => updateFileStatus(f.url, "pending", ""));
+
+  // Remove from failedFiles tracking (will be re-added if they fail again)
+  files.forEach(f => failedFiles.delete(f.url));
+  _updateRetryAllBtn();
+
+  totalDownloads += files.length;
+  setOverall(`${doneDownloads} of ${totalDownloads}`);
+
+  // Reset cancel guard for this retry batch
+  _cancelSent = false;
+  const cancelBtn = document.getElementById("cancel-btn");
+  if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = "✕ Cancel"; }
+
+  try {
+    const res  = await fetch("/api/download/start", {
+      method:  "POST",
+      headers: { "Content-Type": "application/json" },
+      body:    JSON.stringify({ files }),
+    });
+    const data = await res.json();
+    if (data.error) { appendLog(`Retry error: ${data.error}`, "log-fail"); return; }
+    connectSSE();   // reconnect SSE stream for new progress events
+  } catch (err) {
+    appendLog(`Retry failed: ${err.message}`, "log-fail");
+  }
+}
+
+/* ── Show/hide the "Retry All Failed" footer button ────────────────────────── */
+function _updateRetryAllBtn() {
+  const btn = document.getElementById("retry-all-btn");
+  if (!btn) return;
+  btn.style.display = failedFiles.size > 0 ? "inline-flex" : "none";
+  btn.textContent   = `↺ Retry Failed (${failedFiles.size})`;
+}
+
 /* ── Filter bar ─────────────────────────────────────────────────────────────── */
 function buildFilterBar(typeCounts, total) {
   const bar = document.getElementById("filter-bar");
@@ -338,6 +409,13 @@ async function startDownloads() {
     if (sb) { sb.className = "status-badge status-exists"; sb.textContent = "Exists"; }
   });
 
+  // Reset cancel + retry state for this new download session
+  _cancelSent = false;
+  failedFiles.clear();
+  const cancelBtn = document.getElementById("cancel-btn");
+  if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = "✕ Cancel"; }
+  _updateRetryAllBtn();
+
   showProgressPanel();
   setProgressTitle("Preparing…");
   setProgressBar(0, false);
@@ -442,6 +520,10 @@ function connectSSE() {
       if (sp) sp.textContent = "";
       const btn = document.getElementById("dl-btn");
       if (btn) btn.disabled = false;
+      // Re-enable cancel button ready for the next session
+      _cancelSent = false;
+      const cancelBtn = document.getElementById("cancel-btn");
+      if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.textContent = "✕ Cancel"; }
       if (d.save_path) savePath = d.save_path;
     }
   };
@@ -451,9 +533,22 @@ function connectSSE() {
   };
 }
 
+let _cancelSent = false;   // guard: only one cancel request per session
+
 async function cancelDownload() {
-  await fetch("/api/download/cancel", { method: "POST" });
-  appendLog("Cancelled.", "log-info");
+  if (_cancelSent) return;          // already cancelling — ignore extra clicks
+  _cancelSent = true;
+
+  // Immediately disable the button so rapid clicks can't queue more requests
+  const btn = document.getElementById("cancel-btn");
+  if (btn) { btn.disabled = true; btn.textContent = "Cancelling…"; }
+
+  try {
+    await fetch("/api/download/cancel", { method: "POST" });
+    appendLog("Cancelling downloads…", "log-info");
+  } catch (_) {
+    // If the request itself fails the download thread will still time out
+  }
 }
 
 async function openFolder() {
@@ -521,8 +616,23 @@ function updateFileStatus(url, status, savedPath) {
   }
 
   const fa = document.getElementById(`fa-${key}`);
-  if (fa && (status === "done" || status === "saved_link") && savedPath) {
+  if (!fa) return;
+
+  if (status === "done" || status === "saved_link") {
     fa.innerHTML = _navBtnsHTML(url);
+    // File succeeded — remove from failed tracking if it was there
+    failedFiles.delete(url);
+    _updateRetryAllBtn();
+
+  } else if (status === "failed") {
+    // Store file info for retry and show the retry button on this row
+    const info = _getFileInfo(url);
+    if (info) failedFiles.set(url, info);
+    fa.innerHTML = _retryBtnHTML(url);
+    _updateRetryAllBtn();
+
+  } else if (status === "pending") {
+    fa.innerHTML = "";
   }
 }
 
@@ -582,32 +692,222 @@ function toggleTerminal() {
   if (panel) panel.classList.toggle("collapsed");
 }
 
-/* ── Connect Google ─────────────────────────────────────────────────────────── */
-async function connectGoogle() {
-  const email  = document.getElementById("google_email")?.value?.trim() || "";
-  const pw     = document.getElementById("google_password")?.value || "";
-  const btn    = document.getElementById("connect-google-btn");
+/* ── Refresh Chrome Cookies ─────────────────────────────────────────────────── */
+async function refreshCookies() {
+  const btn    = document.getElementById("refresh-cookies-btn");
+  const badge  = document.getElementById("cookie-status");
   const status = document.getElementById("google-status");
 
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Connecting…'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Refreshing…'; }
+  if (badge) { badge.style.display = "flex"; badge.className = "test-result-badge testing";
+               badge.textContent = "Reading Chrome cookies…"; }
 
   try {
-    const res  = await fetch("/api/connect-google", {
-      method:  "POST",
-      headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ email, password: pw }),
-    });
+    const res  = await fetch("/api/refresh-google-cookies", { method: "POST" });
     const data = await res.json();
     if (data.success) {
-      if (status) { status.className = "google-status connected"; status.textContent = "● Connected"; }
-      if (btn)    { btn.textContent = "Reconnect Google Account"; btn.disabled = false; }
+      if (badge) {
+        badge.className = "test-result-badge result-ok";
+        badge.textContent = `✓ Cookies refreshed (${data.count} found)`;
+      }
+      if (status) {
+        status.className = "scard-status-pill pill-ok";
+        status.textContent = "● Cookies loaded";
+      }
     } else {
-      alert("Google login failed: " + (data.error || "Unknown error"));
-      if (btn) { btn.textContent = "Connect Google Account"; btn.disabled = false; }
+      if (badge) {
+        badge.className = "test-result-badge result-fail";
+        badge.textContent = "Failed: " + (data.error || "Unknown error");
+      }
     }
   } catch (err) {
-    alert("Error: " + err.message);
-    if (btn) { btn.textContent = "Connect Google Account"; btn.disabled = false; }
+    if (badge) {
+      badge.className = "test-result-badge result-fail";
+      badge.textContent = "Error: " + err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🔄 Refresh Chrome Cookies"; }
+  }
+}
+
+/* ── Create Chrome debug shortcut ──────────────────────────────────────────── */
+async function createChromeShortcut() {
+  const btn    = document.getElementById("create-shortcut-btn");
+  const badge  = document.getElementById("shortcut-result");
+
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Creating…'; }
+  if (badge) { badge.style.display = "flex"; badge.className = "test-result-badge testing";
+               badge.textContent = "Creating shortcut…"; }
+
+  try {
+    const res  = await fetch("/api/create-chrome-shortcut", { method: "POST" });
+    const data = await res.json();
+    if (data.success) {
+      if (badge) {
+        badge.className = "test-result-badge result-ok";
+        badge.textContent = `✓ Shortcut created: ${data.path}`;
+      }
+    } else {
+      if (badge) {
+        badge.className = "test-result-badge result-fail";
+        badge.textContent = "Failed: " + (data.error || "Unknown error");
+      }
+    }
+  } catch (err) {
+    if (badge) {
+      badge.className = "test-result-badge result-fail";
+      badge.textContent = "Error: " + err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🖥 Create Desktop Shortcut"; }
+  }
+}
+
+/* ── Test Moodle connection ─────────────────────────────────────────────────── */
+async function testMoodleConnection() {
+  const btn   = document.getElementById("test-moodle-btn");
+  const badge = document.getElementById("moodle-test-result");
+
+  if (btn)   { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Testing…'; }
+  if (badge) { badge.style.display = "flex"; badge.className = "test-result-badge testing";
+               badge.textContent = "Navigating to Moodle dashboard…"; }
+
+  try {
+    const res  = await fetch("/api/test-moodle-connection");
+    const data = await res.json();
+
+    if (data.ok) {
+      if (badge) {
+        badge.className = "test-result-badge result-ok";
+        badge.innerHTML = `✓ Connected &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    } else {
+      if (badge) {
+        badge.className = "test-result-badge result-fail";
+        badge.innerHTML = `✗ Failed &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    }
+  } catch (err) {
+    if (badge) { badge.className = "test-result-badge result-fail";
+                 badge.textContent = "✗ Request error: " + err.message; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🧪 Test Moodle"; }
+  }
+}
+
+/* ── Test Google Drive access ───────────────────────────────────────────────── */
+async function testDriveAccess() {
+  const btn   = document.getElementById("test-drive-btn");
+  const badge = document.getElementById("drive-test-result");
+
+  if (btn)   { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Testing…'; }
+  if (badge) { badge.style.display = "flex"; badge.className = "test-result-badge testing";
+               badge.textContent = "Probing Drive download endpoint…"; }
+
+  try {
+    const res  = await fetch("/api/test-drive-access");
+    const data = await res.json();
+
+    if (data.ok) {
+      if (badge) {
+        badge.className = "test-result-badge result-ok";
+        badge.innerHTML = `✓ Ready &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    } else {
+      if (badge) {
+        badge.className = "test-result-badge result-fail";
+        badge.innerHTML = `✗ Failed &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    }
+  } catch (err) {
+    if (badge) { badge.className = "test-result-badge result-fail";
+                 badge.textContent = "✗ Request error: " + err.message; }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🧪 Test Drive Access"; }
+  }
+}
+
+/* ── Run all tests ──────────────────────────────────────────────────────────── */
+async function runAllTests() {
+  const btn  = document.getElementById("run-all-tests-btn");
+  const wrap = document.getElementById("all-tests-result");
+
+  if (btn)  { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Running all tests…'; }
+  if (wrap) { wrap.style.display = "block"; wrap.innerHTML =
+    '<div class="test-result-badge testing" style="display:flex;">⏳ &nbsp;Running Moodle · Google Auth · Drive Access…</div>'; }
+
+  try {
+    const res  = await fetch("/api/run-all-tests");
+    const data = await res.json();
+
+    if (!wrap) return;
+    const rows = [
+      { key: "moodle",       label: "Moodle Session",   icon: "🎓" },
+      { key: "google_auth",  label: "Google Auth",       icon: "🔑" },
+      { key: "drive_access", label: "Drive Download",    icon: "📁" },
+    ];
+
+    const allOk = data.all_ok;
+    let html = `<div class="all-tests-header ${allOk ? 'ok' : 'fail'}">
+      ${allOk ? "✓ All systems operational" : "✗ One or more checks failed"}
+    </div>`;
+
+    rows.forEach(({ key, label, icon }) => {
+      const sub = data[key] || {};
+      const ok  = sub.ok;
+      html += `
+        <div class="all-tests-row">
+          <span class="all-tests-icon">${icon}</span>
+          <span class="all-tests-label">${label}</span>
+          <span class="all-tests-status ${ok ? 'ok' : 'fail'}">${ok ? '✓ OK' : '✗ FAIL'}</span>
+          <span class="all-tests-detail">${esc(sub.detail || '')}</span>
+        </div>`;
+    });
+
+    wrap.innerHTML = html;
+  } catch (err) {
+    if (wrap) wrap.innerHTML =
+      `<div class="test-result-badge result-fail" style="display:flex;">✗ ${esc(err.message)}</div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "▶ Run All Tests"; }
+  }
+}
+
+/* ── Test Google connection ─────────────────────────────────────────────────── */
+async function testGoogleConnection() {
+  const btn    = document.getElementById("test-google-btn");
+  const badge  = document.getElementById("google-test-result");
+
+  if (btn)   { btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Testing…'; }
+  if (badge) {
+    badge.style.display = "flex";
+    badge.className     = "test-result-badge testing";
+    badge.textContent   = "Sending request to Google Drive…";
+  }
+
+  try {
+    const res  = await fetch("/api/test-google-connection");
+    const data = await res.json();
+
+    if (data.ok) {
+      if (badge) {
+        badge.className   = "test-result-badge result-ok";
+        badge.innerHTML   = `✓ Connected &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    } else {
+      if (badge) {
+        const icon = data.status === "cookie_missing" ? "⚠" : "✗";
+        badge.className   = "test-result-badge result-fail";
+        badge.innerHTML   = `${icon} Failed &nbsp;<span class="result-detail">${esc(data.detail)}</span>`;
+      }
+    }
+  } catch (err) {
+    if (badge) {
+      badge.className = "test-result-badge result-fail";
+      badge.textContent = "✗ Request error: " + err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "🧪 Test Connection"; }
   }
 }
 

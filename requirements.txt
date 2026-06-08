@@ -3,3 +3,6 @@ playwright
 beautifulsoup4
 httpx
 python-dotenv
+cryptography
+browser-cookie3
+websocket-client

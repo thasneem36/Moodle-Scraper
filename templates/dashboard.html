@@ -58,7 +58,9 @@
 
     <div class="progress-footer">
       <button class="btn btn-success btn-sm" onclick="openFolder()">📁 Open Folder</button>
-      <button class="btn btn-danger  btn-sm" onclick="cancelDownload()">✕ Cancel</button>
+      <button class="btn btn-danger  btn-sm" id="cancel-btn" onclick="cancelDownload()">✕ Cancel</button>
+      <button class="btn btn-warning btn-sm" id="retry-all-btn"
+              onclick="retryAllFailed()" style="display:none;">↺ Retry Failed</button>
       <button class="btn btn-ghost   btn-sm" onclick="hideProgressPanel()"
               style="margin-left:auto;">Hide</button>
     </div>

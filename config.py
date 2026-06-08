@@ -26,8 +26,6 @@ def get_config() -> dict:
         "moodle_url":               os.getenv("MOODLE_URL", ""),
         "moodle_username":          os.getenv("MOODLE_USERNAME", ""),
         "moodle_password":          os.getenv("MOODLE_PASSWORD", ""),
-        "google_email":             os.getenv("GOOGLE_EMAIL", ""),
-        "google_password":          os.getenv("GOOGLE_PASSWORD", ""),
         "save_path":                os.getenv("SAVE_PATH",
                                               str(Path.home() / "Downloads" / "MoodleFiles")),
         "max_concurrent_downloads": int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")),
@@ -74,12 +72,10 @@ def _write_manual(data: dict) -> None:
 
 
 def has_credentials() -> bool:
-    """True only when all credentials needed for silent auto-login are present."""
+    """True when Moodle credentials are present for silent auto-login."""
     cfg = get_config()
     return all([
         cfg["moodle_url"],
         cfg["moodle_username"],
         cfg["moodle_password"],
-        cfg["google_email"],
-        cfg["google_password"],
     ])

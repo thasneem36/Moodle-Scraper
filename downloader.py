@@ -88,17 +88,29 @@ class FileDownloader:
         on_file_progress: Callable | None = None,
         on_file_complete: Callable | None = None,
         on_terminal: Callable | None = None,
+        gdrive_browser_fn: Callable | None = None,
     ) -> None:
+        """
+        gdrive_browser_fn — optional async callable(file_id: str, save_path: Path) -> Path
+        Used as fallback when the httpx-based Google Drive download receives an
+        HTML response (expired / missing cookies).  Typically wired to
+        MoodleScraper.download_gdrive_via_browser in app.py.
+
+        BUG FIX #3: return_exceptions=True so one failed download does NOT
+        cancel every other in-flight download.
+        """
         sem = asyncio.Semaphore(self.max_concurrent)
         base = Path(base_save_path)
         tasks = [
             self._bounded_download(
                 sem, info, base, cookies, google_cookies,
-                on_file_progress, on_file_complete, on_terminal
+                on_file_progress, on_file_complete, on_terminal,
+                gdrive_browser_fn,
             )
             for info in file_list
         ]
-        await asyncio.gather(*tasks)
+        # return_exceptions=True: one task raising does not cancel the others
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     # ── Per-file bounded download ──────────────────────────────────────
 
@@ -112,6 +124,7 @@ class FileDownloader:
         on_progress: Callable | None,
         on_complete: Callable | None,
         on_terminal: Callable | None = None,
+        gdrive_browser_fn: Callable | None = None,
     ) -> None:
         def _term(type_: str, msg: str):
             if on_terminal:
@@ -172,8 +185,7 @@ class FileDownloader:
                 file_id      = _gdrive_file_id(resolved_url)
 
                 if file_id:
-                    # ── Google Drive URL: one clean attempt, NO .url fallback ──
-                    # If it fails the user sees the real error in the log.
+                    # ── Google Drive: try httpx first, then Playwright fallback ──
                     try:
                         result = await self._download_gdrive(
                             file_id, save_path, google_cookies, _prog
@@ -182,8 +194,28 @@ class FileDownloader:
                             success    = True
                             saved_path = str(result)
                     except Exception as exc:
-                        error_msg = str(exc)
-                        # Intentionally no .url fallback — caller sees the real error.
+                        httpx_error = str(exc)
+                        # If cookies were bad/missing, try the authenticated
+                        # Playwright browser which already holds the live session.
+                        if gdrive_browser_fn and (
+                            "html" in httpx_error.lower()
+                            or "cookie" in httpx_error.lower()
+                            or "403" in httpx_error
+                            or "401" in httpx_error
+                        ):
+                            _term("WARNING",
+                                  f"httpx GDrive failed ({httpx_error[:80]}) "
+                                  f"— retrying via browser for: {info['name']}")
+                            try:
+                                result = await gdrive_browser_fn(file_id, save_path)
+                                if result:
+                                    success    = True
+                                    saved_path = str(result)
+                                    error_msg  = ""
+                            except Exception as exc2:
+                                error_msg = f"browser fallback also failed: {exc2}"
+                        else:
+                            error_msg = httpx_error
 
                 else:
                     # ── Non-GDrive URL: probe → direct download → .url fallback ──
@@ -236,7 +268,8 @@ class FileDownloader:
                     error_msg = str(exc)
 
             # Terminal result notification
-            if success and not error_msg.startswith("saved_link") if error_msg else success:
+            is_saved_link = error_msg.startswith("saved_link") if error_msg else False
+            if success and not is_saved_link:
                 size_str = ""
                 try:
                     if saved_path and Path(saved_path).exists():
@@ -245,7 +278,7 @@ class FileDownloader:
                 except Exception:
                     pass
                 _term("SUCCESS", f"✓ Downloaded: {info['name']}{size_str}")
-            elif error_msg and not error_msg.startswith("saved_link"):
+            elif error_msg and not is_saved_link:
                 _term("ERROR", f"Failed: {info['name']} — {error_msg}")
 
             if on_complete:
@@ -296,8 +329,6 @@ class FileDownloader:
 
                         ct = resp.headers.get("content-type", "")
                         if "text/html" in ct:
-                            # Server returned an HTML page instead of a file
-                            # (e.g. a login wall, a video watch page, etc.)
                             raise ValueError(
                                 f"Server returned HTML instead of a file "
                                 f"(content-type: {ct}). URL may require a browser."
@@ -315,12 +346,15 @@ class FileDownloader:
                             with open(save_path, "wb") as fh:
                                 async for chunk in resp.aiter_bytes(8192):
                                     if self._cancelled:
+                                        # BUG FIX #1: return None (not save_path) so
+                                        # the caller does NOT mark this as success.
+                                        # The partial file is cleaned up below.
                                         fh.close()
                                         try:
                                             save_path.unlink(missing_ok=True)
                                         except Exception:
                                             pass
-                                        return save_path
+                                        return None
                                     fh.write(chunk)
                                     downloaded += len(chunk)
                                     if progress_callback:
@@ -333,10 +367,8 @@ class FileDownloader:
                             raise
                         return save_path
             except OSError:
-                # Disk/filesystem errors (e.g. no space left) are not retriable
                 raise
             except ValueError:
-                # HTML response check — not retriable
                 raise
             except (httpx.HTTPStatusError, httpx.RequestError):
                 if attempt == retries - 1:
@@ -352,11 +384,11 @@ class FileDownloader:
         save_path: Path,
         google_cookies: dict[str, str],
         progress_callback: Callable | None,
+        retries: int = 3,
     ) -> Path | None:
         """
-        Download a Google Drive file using the usercontent.google.com endpoint
-        with confirm=t to skip the virus-scan confirmation page.
-        Uses the caller-supplied Google auth cookies (SID/SAPISID etc.).
+        Download a Google Drive file using the usercontent.google.com endpoint.
+        BUG FIX #9: added retry loop (was 0 retries — any transient error = failure).
         """
         save_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -369,28 +401,42 @@ class FileDownloader:
             "Referer":    "https://drive.google.com/",
         }
 
-        async with httpx.AsyncClient(
-            cookies=google_cookies,
-            headers=headers,
-            follow_redirects=True,
-            timeout=httpx.Timeout(300.0, connect=30.0),
-        ) as client:
-            async with client.stream("GET", download_url) as resp:
-                if resp.status_code != 200:
-                    raise ValueError(
-                        f"Google Drive returned HTTP {resp.status_code} "
-                        f"for file ID {file_id}"
-                    )
+        for attempt in range(retries):
+            if self._cancelled:
+                return None
+            try:
+                async with httpx.AsyncClient(
+                    cookies=google_cookies,
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(300.0, connect=30.0),
+                ) as client:
+                    async with client.stream("GET", download_url) as resp:
+                        if resp.status_code != 200:
+                            raise ValueError(
+                                f"Google Drive returned HTTP {resp.status_code} "
+                                f"for file ID {file_id}"
+                            )
 
-                content_type = resp.headers.get("content-type", "")
-                if "text/html" in content_type:
-                    raise ValueError(
-                        "Google Drive returned an HTML page instead of the file. "
-                        "Google cookies may be missing or expired — go to Settings "
-                        "and click 'Connect Google Account' to refresh them."
-                    )
+                        content_type = resp.headers.get("content-type", "")
+                        if "text/html" in content_type:
+                            # Not retriable — this is an auth failure, not a transient error
+                            raise ValueError(
+                                "Google Drive returned an HTML page instead of the file. "
+                                "Google cookies may be missing or expired — go to Settings "
+                                "and click 'Refresh Chrome Cookies' to reload them."
+                            )
 
-                return await self._stream_to_file(resp, save_path, progress_callback)
+                        return await self._stream_to_file(resp, save_path, progress_callback)
+            except ValueError:
+                raise   # auth / HTML errors are not retriable
+            except OSError:
+                raise   # disk errors are not retriable
+            except Exception:
+                if attempt == retries - 1:
+                    raise
+                await asyncio.sleep(2 ** attempt)
+        return None
 
     # ── Stream open response to file ───────────────────────────────────
 
@@ -399,7 +445,11 @@ class FileDownloader:
         resp: httpx.Response,
         save_path: Path,
         progress_callback: Callable | None,
-    ) -> Path:
+    ) -> Path | None:
+        """
+        BUG FIX #2: return None (not save_path) when cancelled mid-stream,
+        so the caller does not treat a partial/deleted file as success.
+        """
         resp.raise_for_status()
         total      = int(resp.headers.get("content-length", 0))
         downloaded = 0
@@ -418,7 +468,7 @@ class FileDownloader:
                             save_path.unlink(missing_ok=True)
                         except Exception:
                             pass
-                        return save_path
+                        return None   # ← was: return save_path (wrong)
                     fh.write(chunk)
                     downloaded += len(chunk)
                     if progress_callback:
